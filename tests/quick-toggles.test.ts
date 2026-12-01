@@ -102,10 +102,32 @@ test("toggle readers interpret snapshots, including missing values and keys", ()
   });
   assert.equal(def("disable-sticky-keys-shortcut").read(sticky510), false);
   assert.equal(def("classic-context-menu").read(sticky510), true);
+
+  // The key path contains a space ("Terminal Server"); sub-key listings follow the values.
+  const winStations = "HKLM\\SYSTEM\\CurrentControlSet\\Control\\Terminal Server\\WinStations";
+  const winStationsHeader = "HKEY_LOCAL_MACHINE\\SYSTEM\\CurrentControlSet\\Control\\Terminal Server\\WinStations";
+  const rdpOn = snapshotOf({
+    [winStations]: [
+      "",
+      winStationsHeader,
+      "    IdleWinStationPoolCount    REG_DWORD    0x0",
+      "    DWMFRAMEINTERVAL    REG_DWORD    0xf",
+      "",
+      `${winStationsHeader}\\Console`,
+      `${winStationsHeader}\\RDP-Tcp`,
+      "",
+    ].join("\r\n"),
+  });
+  assert.equal(def("unlock-rdp-framerate").read(rdpOn), true);
+  const rdpOff = snapshotOf({
+    [winStations]: ["", winStationsHeader, "    IdleWinStationPoolCount    REG_DWORD    0x0", "", `${winStationsHeader}\\RDP-Tcp`, ""].join("\r\n"),
+  });
+  assert.equal(def("unlock-rdp-framerate").read(rdpOff), false);
+  assert.equal(def("unlock-rdp-framerate").read(snapshotOf({ [winStations]: null })), false);
 });
 
 test("every toggle id has exactly one definition", () => {
-  assert.equal(QUICK_TOGGLE_IDS.length, 18);
+  assert.equal(QUICK_TOGGLE_IDS.length, 19);
   assert.deepEqual(
     QUICK_TOGGLE_DEFS.map((d) => d.id).sort(),
     [...QUICK_TOGGLE_IDS].sort(),
@@ -127,6 +149,7 @@ test("admin flags, after-actions and Win11 gating match the table", () => {
     "disable-web-search",
     "enable-long-paths",
     "exclude-driver-updates",
+    "unlock-rdp-framerate",
   ]);
   const restart = QUICK_TOGGLE_DEFS.filter((d) => d.after === "restartExplorer").map((d) => d.id).sort();
   assert.deepEqual(restart, ["classic-context-menu", "clock-seconds", "disable-web-search", "start-no-recommendations"]);
@@ -220,6 +243,14 @@ test("admin toggles generate the expected commands", () => {
   assert.deepEqual(regArgs("block-auto-update", true), [
     ["reg.exe", "add", "HKLM\\SOFTWARE\\Policies\\Microsoft\\Windows\\WindowsUpdate\\AU", "/v", "NoAutoUpdate", "/t", "REG_DWORD", "/d", "1", "/f"],
   ]);
+  const winStations = "HKLM\\SYSTEM\\CurrentControlSet\\Control\\Terminal Server\\WinStations";
+  assert.deepEqual(regArgs("unlock-rdp-framerate", true), [
+    ["reg.exe", "add", winStations, "/v", "DWMFRAMEINTERVAL", "/t", "REG_DWORD", "/d", "15", "/f"],
+  ]);
+  assert.deepEqual(regArgs("unlock-rdp-framerate", false), [
+    ["reg.exe", "delete", winStations, "/v", "DWMFRAMEINTERVAL", "/f"],
+  ]);
+  assert.equal(def("unlock-rdp-framerate").after, "none");
 });
 
 test("elevated scripts quote every argument and run all commands in one prompt", () => {

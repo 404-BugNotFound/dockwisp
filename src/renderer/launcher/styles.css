@@ -95,6 +95,13 @@ html, body {
 }
 
 body { padding: 0; }
+
+/* 远程桌面会话：窗口不透明（transparent:false），透明圆角无法显示，降级为直角实色背景 */
+html.opaque-window,
+html.opaque-window body {
+  background: rgb(var(--panel-bottom-rgb));
+}
+html.opaque-window .shell { border-radius: 0; }
 button, input, select, textarea { font: inherit; }
 button, input, select, textarea { -webkit-app-region: no-drag; }
 button { color: inherit; }

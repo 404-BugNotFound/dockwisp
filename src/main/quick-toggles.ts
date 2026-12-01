@@ -27,6 +27,7 @@ const POWER_KEY = "HKLM\\SYSTEM\\CurrentControlSet\\Control\\Power";
 const FILESYSTEM_KEY = "HKLM\\SYSTEM\\CurrentControlSet\\Control\\FileSystem";
 const WU_POLICY_KEY = "HKLM\\SOFTWARE\\Policies\\Microsoft\\Windows\\WindowsUpdate";
 const AU_POLICY_KEY = `${WU_POLICY_KEY}\\AU`;
+const WINSTATIONS_KEY = "HKLM\\SYSTEM\\CurrentControlSet\\Control\\Terminal Server\\WinStations";
 
 const WIN11_BUILD = 22000;
 const UAC_CANCELLED = 1223;
@@ -65,6 +66,7 @@ export const QUICK_TOGGLE_IDS = [
   "enable-long-paths",
   "exclude-driver-updates",
   "block-auto-update",
+  "unlock-rdp-framerate",
 ] as const;
 
 export type QuickToggleId = (typeof QUICK_TOGGLE_IDS)[number];
@@ -358,6 +360,17 @@ export const QUICK_TOGGLE_DEFS: readonly QuickToggleDef[] = [
     read: isNum(AU_POLICY_KEY, "NoAutoUpdate", 1),
     on: [dword(AU_POLICY_KEY, "NoAutoUpdate", 1)],
     off: [delValue(AU_POLICY_KEY, "NoAutoUpdate")],
+  },
+  {
+    id: "unlock-rdp-framerate",
+    label: "远程桌面解锁 60 帧",
+    admin: true,
+    after: "none",
+    keys: [WINSTATIONS_KEY],
+    // DWMFRAMEINTERVAL=15 lifts the RDP host's default 30 fps cap to 60 fps.
+    read: isNum(WINSTATIONS_KEY, "DWMFRAMEINTERVAL", 15),
+    on: [dword(WINSTATIONS_KEY, "DWMFRAMEINTERVAL", 15)],
+    off: [delValue(WINSTATIONS_KEY, "DWMFRAMEINTERVAL")],
   },
 ];
 

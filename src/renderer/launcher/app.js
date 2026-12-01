@@ -64,6 +64,15 @@ function applyTheme(theme) {
 }
 
 // Apply the cached theme/transparency before any DOM query to minimize flicker.
+// The main process loads the page with ?opaque=1 for Remote Desktop sessions,
+// where the window is opaque and transparent rounded corners cannot show.
+try {
+  if (new URLSearchParams(window.location.search).get("opaque") === "1") {
+    document.documentElement.classList.add("opaque-window");
+  }
+} catch {
+  // Ignore malformed URLs; the transparent styling stays.
+}
 applyTheme(readCachedTheme());
 applyPanelTransparency(readCachedPanelTransparency());
 
@@ -1251,6 +1260,7 @@ const QUICK_TOGGLE_SECTIONS = [
       { id: "disable-fast-startup", title: "关闭快速启动", description: "关机即完全关机，解决双系统读不到盘、关机后外设仍供电等问题", effect: "下次关机生效" },
       { id: "disable-hibernation", title: "关闭休眠", description: "删除 hiberfil.sys，腾出与内存大小相当的 C 盘空间；同时会关闭快速启动" },
       { id: "enable-long-paths", title: "启用长路径", description: "允许超过 260 个字符的文件路径，开发工具常用", effect: "新启动的程序生效" },
+      { id: "unlock-rdp-framerate", title: "远程桌面 60 帧", description: "解除 RDP 默认 30 帧上限（DWMFRAMEINTERVAL=15），作用于本机作为被连接端；注销后重新登录通常也可以", effect: "重启电脑后生效" },
     ],
   },
 ];
@@ -2027,6 +2037,31 @@ if (openReleaseButton) {
 }
 
 /* ---------- events ---------- */
+// Focus the search box once the window really is in the foreground. The focus
+// IPC can still race the OS activation (e.g. when Windows Settings was in
+// front), so wait a frame and, if the document has no focus yet, focus again
+// on the next window focus event.
+let pendingWindowFocus = null;
+function focusQuery() {
+  const apply = () => {
+    if (!settingsPanel.hidden) return;
+    query.focus();
+    query.select();
+  };
+  if (pendingWindowFocus) {
+    window.removeEventListener("focus", pendingWindowFocus);
+    pendingWindowFocus = null;
+  }
+  requestAnimationFrame(() => {
+    apply();
+    if (document.hasFocus()) return;
+    pendingWindowFocus = () => {
+      pendingWindowFocus = null;
+      apply();
+    };
+    window.addEventListener("focus", pendingWindowFocus, { once: true });
+  });
+}
 api.onFocus((point) => {
   if (!settingsPanel.hidden) return;
   closeContextMenu();
@@ -2038,8 +2073,7 @@ api.onFocus((point) => {
   hoverOriginX = pointerX;
   hoverOriginY = pointerY;
   hoverArmed = false;
-  query.focus();
-  query.select();
+  focusQuery();
   // Startup race recovery: if the first search/resize were lost (IPC handlers
   // not yet registered when the window loaded), run the search once here.
   if (!hasSearched) {

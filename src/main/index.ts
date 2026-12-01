@@ -7,6 +7,7 @@ import {
   ipcMain,
   Menu,
   nativeImage,
+  nativeTheme,
   screen,
   shell,
   Tray,
@@ -174,7 +175,7 @@ let getLauncherPosition: () => { x: number; y: number } | undefined = () => unde
 let suppressLauncherPositionSaveUntil = 0;
 // Forces the launcher into the foreground through the native input helper;
 // assigned once the helper has started.
-let activateLauncher: () => void = () => undefined;
+let activateLauncher: () => void | Promise<unknown> = () => undefined;
 
 /** Show the launcher at its persisted position (or the default when unset). */
 function summonLauncher(openSettings = false): void {
@@ -1384,7 +1385,16 @@ void app.whenReady().then(async () => {
       launcherDialogDepth -= 1;
     }
   };
-  launcher = createLauncherWindow(() => launcherDialogDepth > 0);
+  launcher = createLauncherWindow(() => launcherDialogDepth > 0, {
+    // Remote sessions get an opaque launcher; match its background to the theme.
+    // Detected once here: switching the session between local and remote
+    // needs a Dockwisp restart.
+    opaqueBackground: (() => {
+      const theme = settingsStore.get().theme;
+      const dark = theme === "system" ? nativeTheme.shouldUseDarkColors : theme === "dark";
+      return dark ? "#1b1c23" : "#f6f7fa";
+    })(),
+  });
   launcher.on("close", (event) => {
     if (!quitting) {
       event.preventDefault();
@@ -1481,15 +1491,16 @@ void app.whenReady().then(async () => {
   );
   const helperStarted = helper.start();
   const helperReady = helperStarted && (await helper.waitUntilReady());
-  const focusLauncher = (): void => {
-    if (!launcher || launcher.isDestroyed()) return;
+  const focusLauncher = (): Promise<unknown> | undefined => {
+    if (!launcher || launcher.isDestroyed()) return undefined;
     // A background process cannot reliably take the foreground from a global
     // hotkey. The input helper still owns the key event, so ask it to activate
-    // the window after Electron has shown it.
+    // the window after Electron has shown it. The promise settles once the
+    // helper answered, so callers can focus the page after the switch.
     const handle = launcher.getNativeWindowHandle();
     const nativeHandle =
       handle.length >= 8 ? handle.readBigUInt64LE(0) : BigInt(handle.readUInt32LE(0));
-    void helper.focusWindow(nativeHandle).catch(() => undefined);
+    return helper.focusWindow(nativeHandle).catch(() => undefined);
   };
   const prepareLauncherWindow = (): void => {
     if (!launcher || launcher.isDestroyed()) return;
@@ -1522,8 +1533,14 @@ void app.whenReady().then(async () => {
       settingsStore.get().hotkey.replace(/\s/g, "").toLowerCase() ===
       "alt+space"
     ) {
+      // showLauncher activates the window through the helper and focuses the
+      // page afterwards. During the off-screen reveal it waits 120 ms first,
+      // so claim the foreground right away too, while the Alt+Space input is
+      // fresh; the reveal activates again once the window is in place.
       summonLauncher();
-      focusLauncher();
+      if (launcher && !launcher.isDestroyed() && launcher.getBounds().x < -10_000) {
+        void focusLauncher();
+      }
     }
   });
   const translation = new TranslationController(helper, settingsStore);

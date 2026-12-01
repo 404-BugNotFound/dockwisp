@@ -11,7 +11,31 @@ export interface LauncherPosition {
   y: number;
 }
 
-export function createLauncherWindow(keepOpenOnBlur: () => boolean = () => false): BrowserWindow {
+/**
+ * True when this process runs inside a Remote Desktop session. Windows sets
+ * SESSIONNAME to "RDP-Tcp#N" for RDP sessions and "Console" locally. The value
+ * is inherited when the process starts, so switching an existing session
+ * between local and remote only takes effect after Dockwisp restarts.
+ */
+export function isRemoteSession(env: NodeJS.ProcessEnv = process.env): boolean {
+  return /^rdp-/i.test(env.SESSIONNAME ?? "");
+}
+
+/** Launcher windows created opaque because a remote session cannot show them transparent. */
+const opaqueLaunchers = new WeakSet<BrowserWindow>();
+
+export interface LauncherWindowOptions {
+  /** Opaque window for Remote Desktop sessions; defaults to isRemoteSession(). */
+  opaque?: boolean;
+  /** Background of the opaque window, matching the current theme. */
+  opaqueBackground?: string;
+}
+
+export function createLauncherWindow(
+  keepOpenOnBlur: () => boolean = () => false,
+  options: LauncherWindowOptions = {},
+): BrowserWindow {
+  const opaque = options.opaque ?? isRemoteSession();
   const window = new BrowserWindow({
     width: LAUNCHER_WIDTH,
     height: LAUNCHER_HEIGHT,
@@ -20,9 +44,11 @@ export function createLauncherWindow(keepOpenOnBlur: () => boolean = () => false
     resizable: false,
     alwaysOnTop: true,
     skipTaskbar: true,
-    transparent: true,
+    // A transparent (layered) window may never appear in an RDP session, so
+    // fall back to an opaque window there.
+    transparent: !opaque,
     hasShadow: false,
-    backgroundColor: "#00000000",
+    backgroundColor: opaque ? (options.opaqueBackground ?? "#1b1c23") : "#00000000",
     webPreferences: {
       preload: path.join(__dirname, "..", "preload", "launcher.js"),
       contextIsolation: true,
@@ -30,7 +56,11 @@ export function createLauncherWindow(keepOpenOnBlur: () => boolean = () => false
       sandbox: true,
     },
   });
-  void window.loadFile(path.join(__dirname, "..", "renderer", "launcher", "index.html"));
+  if (opaque) opaqueLaunchers.add(window);
+  void window.loadFile(
+    path.join(__dirname, "..", "renderer", "launcher", "index.html"),
+    opaque ? { query: { opaque: "1" } } : undefined,
+  );
   let blurTimer: NodeJS.Timeout | null = null;
   window.on("blur", () => {
     if (blurTimer) clearTimeout(blurTimer);
@@ -100,7 +130,7 @@ export function showLauncher(
   window: BrowserWindow,
   openSettings = false,
   position?: LauncherPosition | null,
-  activate?: () => void,
+  activate?: () => void | Promise<unknown>,
 ): void {
   if (openSettings) {
     window.setSize(SETTINGS_WIDTH, SETTINGS_HEIGHT, false);
@@ -118,6 +148,23 @@ export function showLauncher(
     if (openSettings) target = clampToWorkArea(target, width, height);
   }
   const { x, y } = target;
+  // Each call supersedes any reveal still waiting on an earlier one.
+  const generation = (showGenerations.get(window) ?? 0) + 1;
+  showGenerations.set(window, generation);
+  const current = (): boolean =>
+    !window.isDestroyed() && showGenerations.get(window) === generation;
+  // Runs once the window is in the foreground: give the page keyboard focus
+  // and tell the renderer, which focuses the search box. Doing this before the
+  // foreground switch leaves the input without focus when another app (e.g.
+  // Windows Settings) was active.
+  const afterForeground = (): void => {
+    if (!current()) return;
+    window.webContents.focus();
+    window.webContents.send(
+      openSettings ? "launcher:open-settings" : "launcher:focus",
+      openSettings ? undefined : screen.getCursorScreenPoint(),
+    );
+  };
   // Electron's focus() alone often fails for a background process, which
   // leaves the launcher behind the foreground window and never blurred. Raise
   // it, then let the caller force the foreground through the input helper.
@@ -125,15 +172,31 @@ export function showLauncher(
     window.setAlwaysOnTop(true);
     window.moveTop();
     window.focus();
-    activate?.();
+    let pending: void | Promise<unknown> = undefined;
+    try {
+      pending = activate?.();
+    } catch {
+      pending = undefined;
+    }
+    // The helper activates the window asynchronously; wait for its answer so
+    // the page focus lands after the final foreground switch.
+    void Promise.resolve(pending)
+      .catch(() => undefined)
+      .then(afterForeground);
   };
   const showAtTarget = (): void => {
-    if (window.isDestroyed() || !window.isVisible()) return;
+    if (!current() || !window.isVisible()) return;
     window.setPosition(x, y, false);
     bringToFront();
   };
   if (window.isVisible()) {
     window.setPosition(x, y, false);
+    bringToFront();
+  } else if (opaqueLaunchers.has(window)) {
+    // Remote sessions use an opaque window without the fade, and parking it
+    // off-screen there can keep it from ever appearing. Show it in place.
+    window.setPosition(x, y, false);
+    window.show();
     bringToFront();
   } else {
     // Windows fades a newly shown transparent window in over ~100 ms, which
@@ -143,8 +206,6 @@ export function showLauncher(
     window.show();
     setTimeout(showAtTarget, 120);
   }
-  window.webContents.send(
-    openSettings ? "launcher:open-settings" : "launcher:focus",
-    openSettings ? undefined : screen.getCursorScreenPoint(),
-  );
 }
+
+const showGenerations = new WeakMap<BrowserWindow, number>();
