@@ -4,6 +4,11 @@ import { createServer } from "node:net";
 
 let pipeServer = null;
 let pipeBytes = -1;
+let pipeConnectedAt = 0;
+let pipeEndedAt = 0;
+let captureSentAt = 0;
+const startedAt = Date.now();
+const OVERALL_TIMEOUT_MS = 8_000;
 
 const child = spawn("native/bin/mouse-hook.exe", [], {
   cwd: process.cwd(),
@@ -14,9 +19,9 @@ const lines = createInterface({ input: child.stdout });
 const seen = new Set();
 const timeout = setTimeout(() => {
   child.kill();
-  console.error("native helper smoke test timed out");
+  console.error(`native helper smoke test timed out after ${OVERALL_TIMEOUT_MS} ms (seen=${[...seen].join(",")})`);
   process.exitCode = 1;
-}, 8_000);
+}, OVERALL_TIMEOUT_MS);
 
 lines.on("line", (line) => {
   const message = JSON.parse(line);
@@ -41,21 +46,34 @@ lines.on("line", (line) => {
     // verify the helper delivers exactly 64*64 RGBA bytes.
     const pipeName = `dockwisp-test-${process.pid}`;
     const server = createServer((socket) => {
+      pipeConnectedAt = Date.now();
       let received = 0;
       socket.on("data", (chunk) => {
         received += chunk.length;
       });
       socket.on("end", () => {
         pipeBytes = received;
+        pipeEndedAt = Date.now();
       });
     });
     server.listen(`\\\\.\\pipe\\${pipeName}`, () => {
+      captureSentAt = Date.now();
       child.stdin.write(`capture 5 0 0 64 64 ${pipeName}\n`);
     });
     pipeServer = server;
   } else if (message.id === "5") {
+    const respondedAt = Date.now();
     setTimeout(() => {
       if (message.ok && pipeBytes === 64 * 64 * 4) seen.add("capture");
+      else {
+        console.error(
+          `capture diagnostics: message=${JSON.stringify(message)} pipeBytes=${pipeBytes} ` +
+            `expected=${64 * 64 * 4} captureMs=${respondedAt - captureSentAt} ` +
+            `pipeConnectedMs=${pipeConnectedAt ? pipeConnectedAt - captureSentAt : "never"} ` +
+            `pipeEndedMs=${pipeEndedAt ? pipeEndedAt - captureSentAt : "never"} ` +
+            `sinceStartMs=${Date.now() - startedAt} overallTimeoutMs=${OVERALL_TIMEOUT_MS}`,
+        );
+      }
       pipeServer?.close();
       child.stdin.write("hotkey 6 0\n");
     }, 200);
