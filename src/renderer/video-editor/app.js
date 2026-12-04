@@ -13,7 +13,6 @@ const $ = (id) => document.getElementById(id);
 const ui = {
   fileLine: $("fileLine"),
   openFile: $("openFile"),
-  closeWindow: $("closeWindow"),
   ffBanner: $("ffBanner"),
   chooseFfmpeg: $("chooseFfmpeg"),
   downloadFfmpeg: $("downloadFfmpeg"),
@@ -22,7 +21,6 @@ const ui = {
   dropzone: $("dropzone"),
   dropVeil: $("dropVeil"),
   workspace: $("workspace"),
-  toolHint: $("toolHint"),
   infoChips: $("infoChips"),
   viewport: $("viewport"),
   video: $("video"),
@@ -628,11 +626,16 @@ const TOOL_HINT = {
 
 function setTool(tool) {
   if (state.out.format === "mp3" && tool !== "none") return;
+  // The tool hint used to live in the toolstrip; now it's a one-off toast so the row stays short.
+  if (tool !== "none" && state.tool !== tool && state.path) {
+    const empty = tool === "crop" ? !state.crop : state.masks.length === 0;
+    if (empty) showToast(TOOL_HINT[tool]);
+  }
   state.tool = tool;
   for (const btn of document.querySelectorAll("[data-tool]")) {
     btn.setAttribute("aria-pressed", String(btn.dataset.tool === tool));
   }
-  ui.toolHint.textContent = TOOL_HINT[tool];
+  ui.overlay.title = tool === "none" && state.path ? TOOL_HINT.none : "";
   if (tool !== "none") pauseVideo();
   renderBoxes();
 }
@@ -1316,9 +1319,11 @@ function renderSummary() {
 function renderInfo() {
   const info = state.info || {};
   const recName = rec.active && rec.defaultName ? rec.defaultName : "";
-  ui.fileLine.textContent = state.path ? recName || info.name || baseName(state.path) : "剪切、裁剪、打码，导出为 MP4 / GIF / MP3";
+  const name = state.path ? recName || info.name || baseName(state.path) : "";
+  ui.fileLine.textContent = name;
   // Don't expose the temp file path of a recording.
   ui.fileLine.title = state.path ? (recName || state.path) : "";
+  ui.fileLine.hidden = !name;
   ui.infoChips.textContent = "";
   const chips = [];
   if (state.W && state.H) chips.push([`${state.W} × ${state.H}`, "分辨率"]);
@@ -1936,15 +1941,6 @@ window.addEventListener("keydown", (event) => {
     default:
       break;
   }
-});
-
-ui.closeWindow.addEventListener("click", () => {
-  if (state.exporting) {
-    showToast("正在导出，请先取消");
-    return;
-  }
-  if (typeof api.close === "function") api.close();
-  else window.close();
 });
 
 // --- Layout observers ---------------------------------------------------------
