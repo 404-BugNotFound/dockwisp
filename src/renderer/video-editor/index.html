@@ -1,0 +1,289 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="light">
+  <head>
+    <meta charset="UTF-8" />
+    <meta
+      http-equiv="Content-Security-Policy"
+      content="default-src 'self'; img-src 'self' data:; media-src 'self' blob: dockwisp-media:; style-src 'self'; script-src 'self'"
+    />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>视频工具箱</title>
+    <link rel="stylesheet" href="styles.css" />
+    <script src="app.js" defer></script>
+  </head>
+  <body>
+    <header class="topbar">
+      <div class="brand">
+        <span class="brand-mark" aria-hidden="true">
+          <svg viewBox="0 0 24 24"><rect x="3" y="5" width="18" height="14" rx="2.5"/><path d="M3 9h18M3 15h18M7.5 5v4M12 5v4M16.5 5v4M7.5 15v4M12 15v4M16.5 15v4"/></svg>
+        </span>
+        <div class="brand-text">
+          <div class="brand-title">视频工具箱</div>
+          <div class="brand-sub" id="fileLine">剪切、裁剪、打码，导出为 MP4 / GIF / MP3</div>
+        </div>
+      </div>
+      <div class="actions">
+        <button id="openFile" class="soft-button" type="button" title="打开视频 (Ctrl+O)">打开视频</button>
+        <button id="closeWindow" class="icon-button" type="button" aria-label="关闭" title="关闭 (Esc)">
+          <svg viewBox="0 0 24 24"><path d="M6 6 L18 18 M18 6 L6 18"/></svg>
+        </button>
+      </div>
+    </header>
+
+    <div id="ffBanner" class="banner" role="status" hidden>
+      <span class="banner-icon" aria-hidden="true">
+        <svg viewBox="0 0 24 24"><path d="M12 3l9.5 17h-19z"/><path d="M12 10v4.5M12 17.6v.2"/></svg>
+      </span>
+      <span class="banner-text"><b>未找到 ffmpeg。</b>可以正常预览和编辑，导出时需要 ffmpeg。</span>
+      <span class="banner-actions">
+        <button id="chooseFfmpeg" class="soft-button small" type="button">指定 ffmpeg.exe</button>
+        <button id="downloadFfmpeg" class="soft-button small ghost" type="button">下载 ffmpeg</button>
+      </span>
+    </div>
+
+    <main id="stage" class="stage">
+      <!-- Empty state -->
+      <section id="empty" class="empty">
+        <div id="dropzone" class="dropzone" role="button" tabindex="0" title="点击选择视频">
+          <span class="drop-icon" aria-hidden="true">
+            <svg viewBox="0 0 24 24"><rect x="3" y="5" width="18" height="14" rx="2.5"/><path d="M10 9.5v5l4.2-2.5z"/></svg>
+          </span>
+          <div class="drop-title">拖入视频，或点击选择文件</div>
+          <div class="drop-sub">MP4、MOV、MKV、WebM、AVI 等常见格式，录屏文件也可以</div>
+          <ul class="feature-list" aria-label="可以做的事">
+            <li>剪掉首尾</li>
+            <li>截取片段</li>
+            <li>裁剪画面</li>
+            <li>区域打码</li>
+            <li>转 GIF</li>
+            <li>提取 MP3</li>
+          </ul>
+        </div>
+      </section>
+
+      <!-- Workspace -->
+      <section id="workspace" class="workspace" hidden>
+        <div class="editor-col">
+          <div class="toolstrip">
+            <div class="seg" role="group" aria-label="画面工具">
+              <button class="seg-button" type="button" data-tool="none" aria-pressed="true" title="点击画面播放 / 暂停">预览</button>
+              <button class="seg-button" type="button" data-tool="crop" aria-pressed="false" title="在画面上拖出裁剪框">裁剪</button>
+              <button class="seg-button" type="button" data-tool="mask" aria-pressed="false" title="在画面上拖出打码区域">打码</button>
+            </div>
+            <span id="toolHint" class="tool-hint">点击画面可播放或暂停</span>
+            <span class="spacer"></span>
+            <div id="infoChips" class="info-chips"></div>
+          </div>
+
+          <div id="viewport" class="viewport">
+            <video id="video" preload="auto" playsinline></video>
+            <div id="overlay" class="overlay tool-none"></div>
+            <div id="videoMsg" class="video-msg" hidden></div>
+            <div id="loading" class="loading" hidden><span class="spinner" aria-hidden="true"></span>正在读取视频…</div>
+          </div>
+
+          <div class="transport">
+            <div class="transport-group">
+              <button id="goIn" class="icon-button" type="button" aria-label="跳到入点" title="跳到入点 (Home)">
+                <svg viewBox="0 0 24 24"><path d="M6 5v14"/><path d="M18 6l-8 6 8 6z"/></svg>
+              </button>
+              <button id="backSec" class="text-button" type="button" title="后退 1 秒 (Shift+←)">−1s</button>
+              <button id="backFrame" class="icon-button" type="button" aria-label="上一帧" title="上一帧 (←)">
+                <svg viewBox="0 0 24 24"><path d="M15 6l-6 6 6 6"/></svg>
+              </button>
+              <button id="playBtn" class="play-button" type="button" aria-label="播放" title="播放 / 暂停 (空格)">
+                <svg class="ico-play" viewBox="0 0 24 24"><path d="M8 5.5v13l10.5-6.5z"/></svg>
+                <svg class="ico-pause" viewBox="0 0 24 24"><path d="M7 5h3.5v14H7zM13.5 5H17v14h-3.5z"/></svg>
+              </button>
+              <button id="fwdFrame" class="icon-button" type="button" aria-label="下一帧" title="下一帧 (→)">
+                <svg viewBox="0 0 24 24"><path d="M9 6l6 6-6 6"/></svg>
+              </button>
+              <button id="fwdSec" class="text-button" type="button" title="前进 1 秒 (Shift+→)">+1s</button>
+              <button id="goOut" class="icon-button" type="button" aria-label="跳到出点" title="跳到出点 (End)">
+                <svg viewBox="0 0 24 24"><path d="M18 5v14"/><path d="M6 6l8 6-8 6z"/></svg>
+              </button>
+            </div>
+            <div class="timecode"><span id="curTime">00:00.00</span><span class="tc-sep">/</span><span id="durTime">00:00.00</span></div>
+            <span class="spacer"></span>
+            <div class="transport-group">
+              <button id="setIn" class="soft-button small" type="button" title="把当前位置设为入点 (I)">设为入点</button>
+              <button id="setOut" class="soft-button small" type="button" title="把当前位置设为出点 (O)">设为出点</button>
+            </div>
+          </div>
+
+          <div class="timeline">
+            <div id="track" class="track" title="点击或拖动定位">
+              <div id="ticks" class="ticks" aria-hidden="true"></div>
+              <div id="shadeL" class="trim-shade"></div>
+              <div id="shadeR" class="trim-shade"></div>
+              <div id="range" class="range"></div>
+              <div id="maskSpan" class="mask-span" hidden></div>
+              <div id="playhead" class="playhead"><span class="playhead-knob"></span></div>
+              <div id="handleIn" class="handle handle-in" role="slider" tabindex="-1" aria-label="入点"><span></span></div>
+              <div id="handleOut" class="handle handle-out" role="slider" tabindex="-1" aria-label="出点"><span></span></div>
+            </div>
+            <div class="track-labels">
+              <span id="labelIn" class="tl-in">入点 00:00.00</span>
+              <span id="labelLen" class="tl-len">片段 00:00.00</span>
+              <span id="labelOut" class="tl-out">出点 00:00.00</span>
+            </div>
+          </div>
+        </div>
+
+        <aside id="side" class="side">
+          <section class="panel">
+            <div class="panel-head">
+              <span class="panel-title">片段</span>
+              <button id="resetTrim" class="link-button" type="button">还原整段</button>
+            </div>
+            <div class="time-grid">
+              <span class="field-label">开始</span>
+              <input id="inInput" class="input time-input" type="text" spellcheck="false" autocomplete="off" aria-label="入点时间" />
+              <button id="inNow" class="mini-button" type="button" title="使用当前播放位置">当前</button>
+              <span class="field-label">结束</span>
+              <input id="outInput" class="input time-input" type="text" spellcheck="false" autocomplete="off" aria-label="出点时间" />
+              <button id="outNow" class="mini-button" type="button" title="使用当前播放位置">当前</button>
+            </div>
+          </section>
+
+          <section class="panel" data-visual>
+            <div class="panel-head">
+              <span class="panel-title">画面裁剪</span>
+              <button id="clearCrop" class="link-button" type="button" hidden>取消裁剪</button>
+            </div>
+            <div class="seg wide" role="group" aria-label="裁剪比例" id="ratioSeg">
+              <button class="seg-button" type="button" data-ratio="free" aria-pressed="true">自由</button>
+              <button class="seg-button" type="button" data-ratio="16:9" aria-pressed="false">16:9</button>
+              <button class="seg-button" type="button" data-ratio="4:3" aria-pressed="false">4:3</button>
+              <button class="seg-button" type="button" data-ratio="1:1" aria-pressed="false">1:1</button>
+              <button class="seg-button" type="button" data-ratio="9:16" aria-pressed="false">9:16</button>
+            </div>
+            <div id="cropInfo" class="panel-note">切到“裁剪”后在画面上拖出裁剪框</div>
+          </section>
+
+          <section class="panel" data-visual>
+            <div class="panel-head">
+              <span class="panel-title">区域打码 <span id="maskCount" class="count"></span></span>
+              <button id="addMask" class="link-button" type="button">＋ 添加</button>
+            </div>
+            <div id="maskEmpty" class="panel-note">切到“打码”后在画面上拖出要遮挡的区域，可以加多个</div>
+            <ul id="maskList" class="mask-list"></ul>
+          </section>
+
+          <section class="panel">
+            <div class="panel-head"><span class="panel-title">输出</span></div>
+
+            <div class="field-row">
+              <span class="field-label">格式</span>
+              <div class="seg wide" role="group" aria-label="输出格式" id="formatSeg">
+                <button class="seg-button" type="button" data-format="mp4" aria-pressed="true">MP4</button>
+                <button class="seg-button" type="button" data-format="gif" aria-pressed="false">GIF</button>
+                <button class="seg-button" type="button" data-format="mp3" aria-pressed="false">MP3</button>
+              </div>
+            </div>
+
+            <div class="field-row" data-visual>
+              <span class="field-label">宽度</span>
+              <div class="inline">
+                <select id="widthSelect" class="input select" aria-label="目标宽度">
+                  <option value="original">原始</option>
+                  <option value="1920">1920</option>
+                  <option value="1280">1280</option>
+                  <option value="854">854</option>
+                  <option value="custom">自定义</option>
+                </select>
+                <input id="customWidth" class="input num-input" type="number" min="16" max="7680" step="2" placeholder="宽度" aria-label="自定义宽度" hidden />
+              </div>
+            </div>
+
+            <div class="field-row" id="gifFpsRow" hidden>
+              <span class="field-label">帧率</span>
+              <select id="gifFps" class="input select" aria-label="GIF 帧率">
+                <option value="10">10 fps</option>
+                <option value="12">12 fps</option>
+                <option value="15" selected>15 fps</option>
+                <option value="20">20 fps</option>
+                <option value="25">25 fps</option>
+              </select>
+            </div>
+
+            <div class="field-row">
+              <span class="field-label">质量</span>
+              <div class="seg wide" role="group" aria-label="质量" id="qualitySeg">
+                <button class="seg-button" type="button" data-quality="high" aria-pressed="true">高</button>
+                <button class="seg-button" type="button" data-quality="medium" aria-pressed="false">中</button>
+                <button class="seg-button" type="button" data-quality="small" aria-pressed="false">小</button>
+              </div>
+            </div>
+
+            <div class="field-row">
+              <span class="field-label">速度</span>
+              <select id="speedSelect" class="input select" aria-label="播放速度">
+                <option value="0.25">0.25×</option>
+                <option value="0.5">0.5×</option>
+                <option value="0.75">0.75×</option>
+                <option value="1" selected>1×（原速）</option>
+                <option value="1.25">1.25×</option>
+                <option value="1.5">1.5×</option>
+                <option value="2">2×</option>
+                <option value="3">3×</option>
+                <option value="4">4×</option>
+              </select>
+            </div>
+
+            <label class="check" id="removeAudioRow">
+              <input id="removeAudio" type="checkbox" />
+              <span id="removeAudioText">去掉声音</span>
+            </label>
+          </section>
+        </aside>
+      </section>
+
+      <div id="dropVeil" class="drop-veil" hidden>
+        <div class="drop-veil-inner">松开以打开视频</div>
+      </div>
+    </main>
+
+    <footer id="exportBar" class="exportbar" hidden>
+      <div id="exIdle" class="ex-state">
+        <span id="summary" class="summary"></span>
+        <button id="exportBtn" class="soft-button primary big" type="button">导出</button>
+      </div>
+      <div id="exRunning" class="ex-state" hidden>
+        <div class="progress-wrap">
+          <div class="progress-top">
+            <span id="progressLabel">准备中…</span>
+            <span id="progressPct" class="pct"></span>
+          </div>
+          <div class="progress"><div id="progressBar" class="progress-bar"></div></div>
+        </div>
+        <button id="cancelBtn" class="soft-button" type="button">取消</button>
+      </div>
+      <div id="exDone" class="ex-state" hidden>
+        <span class="result ok">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M8 12.5l2.8 2.8L16.5 9.5"/></svg>
+          <span id="doneText" class="result-text">已导出</span>
+        </span>
+        <span class="ex-actions">
+          <button id="openOutput" class="soft-button primary" type="button">打开文件</button>
+          <button id="revealOutput" class="soft-button" type="button">打开所在文件夹</button>
+          <button id="doneClose" class="icon-button" type="button" aria-label="继续编辑" title="继续编辑">
+            <svg viewBox="0 0 24 24"><path d="M6 6 L18 18 M18 6 L6 18"/></svg>
+          </button>
+        </span>
+      </div>
+      <div id="exError" class="ex-state" hidden>
+        <span class="result err">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 7.5v5.5M12 16.3v.2"/></svg>
+          <span id="errorText" class="result-text">导出失败</span>
+        </span>
+        <span class="ex-actions">
+          <button id="errorBack" class="soft-button" type="button">返回</button>
+          <button id="retryBtn" class="soft-button primary" type="button">重试</button>
+        </span>
+      </div>
+    </footer>
+
+    <div id="toast" class="toast" hidden></div>
+  </body>
+</html>

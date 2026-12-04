@@ -510,6 +510,7 @@ function applyFileTagFilter(list) {
     if (isStatusRow(match)) return true;
     if (match.action === "convert") return true; // keep the "更多选项" entry
     if (match.action === "lan-transfer") return true;
+    if (match.action === "video-editor") return true;
     const haystack = `${match.title || ""} ${match.subtitle || ""}`.toLowerCase();
     return haystack.includes(needle);
   });
@@ -1648,6 +1649,8 @@ async function openSettings(page = "settings") {
   document.querySelector("#translation-endpoint").value = settings.translation.endpoint;
   document.querySelector("#translation-key").value = settings.translation.apiKey;
   document.querySelector("#process-blacklist").value = settings.processBlacklist.join("\n");
+  document.querySelector("#record-quality").value = settings.recordQuality || "high";
+  document.querySelector("#ffmpeg-path").value = settings.ffmpegPath || "";
   const hotkeyState = document.querySelector("#hotkey-state");
   hotkeyState.textContent = settings.registeredHotkey
     ? `快捷键已启用 · ${settings.registeredHotkey}`
@@ -1719,6 +1722,8 @@ async function applySettingChange(patch) {
     document.querySelector("#long-press").value = saved.longPressMs;
     document.querySelector("#launch-at-login").checked = saved.launchAtLogin;
     document.querySelector("#translation-enabled").checked = saved.translationEnabled;
+    document.querySelector("#record-quality").value = saved.recordQuality || "high";
+    document.querySelector("#ffmpeg-path").value = saved.ffmpegPath || "";
     status.textContent = "已自动保存";
   } catch (error) {
     status.textContent = error.message || String(error);
@@ -1734,6 +1739,8 @@ const settingFields = [
   ["#translation-provider", (el) => ({ translation: { provider: el.value } })],
   ["#translation-endpoint", (el) => ({ translation: { endpoint: el.value } })],
   ["#translation-key", (el) => ({ translation: { apiKey: el.value } })],
+  ["#record-quality", (el) => ({ recordQuality: el.value })],
+  ["#ffmpeg-path", (el) => ({ ffmpegPath: el.value })],
   [
     "#process-blacklist",
     (el) => ({
@@ -1750,11 +1757,27 @@ for (const [selector, toPatch] of settingFields) {
   // blur or Enter, so a half-typed hotkey is never registered.
   element?.addEventListener("change", () => void applySettingChange(toPatch(element)));
 }
-for (const selector of ["#hotkey", "#screenshot-hotkey", "#translation-endpoint", "#translation-key", "#long-press"]) {
+for (const selector of ["#hotkey", "#screenshot-hotkey", "#translation-endpoint", "#translation-key", "#long-press", "#ffmpeg-path"]) {
   document.querySelector(selector)?.addEventListener("keydown", (event) => {
     if (event.key === "Enter") event.currentTarget.blur();
   });
 }
+
+document.querySelector("#browse-ffmpeg")?.addEventListener("click", async () => {
+  const status = document.querySelector("#settings-status");
+  if (!api || typeof api.pickFfmpegPath !== "function") {
+    status.textContent = "当前版本不支持浏览选择，请直接输入路径";
+    return;
+  }
+  try {
+    const picked = await api.pickFfmpegPath();
+    if (!picked) return;
+    document.querySelector("#ffmpeg-path").value = picked;
+    await applySettingChange({ ffmpegPath: picked });
+  } catch (error) {
+    status.textContent = error.message || String(error);
+  }
+});
 
 document.querySelector("#add-plugin").addEventListener("click", async () => {
   try {

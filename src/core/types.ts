@@ -170,7 +170,8 @@ export interface BuiltinMatch {
     | "convert"
     | "translate-window"
     | "convert-to"
-    | "lan-transfer";
+    | "lan-transfer"
+    | "video-editor";
   title: string;
   subtitle: string;
   score: number;

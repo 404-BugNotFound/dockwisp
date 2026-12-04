@@ -6,6 +6,13 @@
 const FRAME_RATE = 30;
 const TIMESLICE_MS = 1000;
 const AUDIO_BITRATE = 128000;
+const MIN_VIDEO_BPS = 4e6;
+// Bits per pixel per frame, and the cap for each quality setting.
+const QUALITY_TIERS = {
+  standard: { bitsPerPixel: 0.12, maxBps: 16e6 },
+  high: { bitsPerPixel: 0.25, maxBps: 30e6 },
+  ultra: { bitsPerPixel: 0.5, maxBps: 50e6 },
+};
 
 const api = window.recorder;
 const video = document.getElementById("source");
@@ -38,10 +45,10 @@ function pickMimeType(withAudio) {
   return candidates.find((type) => MediaRecorder.isTypeSupported(type)) || "";
 }
 
-function videoBitrate(width, height) {
-  // Roughly 0.12 bits per pixel per frame, clamped to 2-16 Mbps.
-  const bits = width * height * FRAME_RATE * 0.12;
-  return Math.round(Math.min(16e6, Math.max(2e6, bits)));
+function videoBitrate(width, height, quality) {
+  const tier = QUALITY_TIERS[quality] || QUALITY_TIERS.high;
+  const bits = width * height * FRAME_RATE * tier.bitsPerPixel;
+  return Math.round(Math.min(tier.maxBps, Math.max(MIN_VIDEO_BPS, bits)));
 }
 
 function fail(error) {
@@ -83,14 +90,28 @@ async function buildVideoTrack(displayStream, config) {
   // The captured frame may not be at physical resolution; scale the crop.
   const scaleX = video.videoWidth / config.displayWidth;
   const scaleY = video.videoHeight / config.displayHeight;
-  const sx = config.crop.x * scaleX;
-  const sy = config.crop.y * scaleY;
-  const sw = config.crop.width * scaleX;
-  const sh = config.crop.height * scaleY;
+  const native = Math.abs(scaleX - 1) < 0.01 && Math.abs(scaleY - 1) < 0.01;
+  let sx = config.crop.x * scaleX;
+  let sy = config.crop.y * scaleY;
+  let sw = config.crop.width * scaleX;
+  let sh = config.crop.height * scaleY;
   // Even dimensions keep H.264 encoders happy.
   canvas.width = Math.max(2, Math.round(sw / 2) * 2);
   canvas.height = Math.max(2, Math.round(sh / 2) * 2);
   const context = canvas.getContext("2d", { alpha: false });
+  if (native) {
+    // 1:1 capture: copy whole pixels without resampling.
+    sx = Math.round(sx);
+    sy = Math.round(sy);
+    sw = canvas.width;
+    sh = canvas.height;
+    if (sx + sw > video.videoWidth) sx = Math.max(0, video.videoWidth - sw);
+    if (sy + sh > video.videoHeight) sy = Math.max(0, video.videoHeight - sh);
+    context.imageSmoothingEnabled = false;
+  } else {
+    context.imageSmoothingEnabled = true;
+    context.imageSmoothingQuality = "high";
+  }
   const draw = () => context.drawImage(video, sx, sy, sw, sh, 0, 0, canvas.width, canvas.height);
   draw();
   // Timers keep running in this hidden window (backgroundThrottling: false),
@@ -123,26 +144,36 @@ async function start() {
   const config = await api.getConfig();
   if (!config) throw new Error("录屏配置缺失");
 
+  const quality = QUALITY_TIERS[config.quality] ? config.quality : "high";
   const displayStream = await navigator.mediaDevices.getDisplayMedia({
     video: {
-      width: { ideal: config.displayWidth },
-      height: { ideal: config.displayHeight },
+      width: { ideal: config.displayWidth, max: config.displayWidth },
+      height: { ideal: config.displayHeight, max: config.displayHeight },
       frameRate: { ideal: FRAME_RATE },
     },
     audio: config.audio !== "none",
   });
   for (const track of displayStream.getTracks()) ownedTracks.push(track);
+  const sourceSettings = displayStream.getVideoTracks()[0]?.getSettings() || {};
 
   const videoTrack = await buildVideoTrack(displayStream, config);
+  try {
+    videoTrack.contentHint = "detail";
+  } catch {
+    // Older engines may reject the hint; it is only an encoder hint.
+  }
   const audioTrack = await buildAudioTrack(displayStream, config);
   const tracks = audioTrack ? [videoTrack, audioTrack] : [videoTrack];
   const stream = new MediaStream(tracks);
 
   const settings = videoTrack.getSettings();
-  const width = settings.width || config.crop.width;
-  const height = settings.height || config.crop.height;
+  const width = (config.fullScreen ? settings.width : canvas.width) || settings.width || config.crop.width;
+  const height = (config.fullScreen ? settings.height : canvas.height) || settings.height || config.crop.height;
+  const captureWidth = video.videoWidth || sourceSettings.width || 0;
+  const captureHeight = video.videoHeight || sourceSettings.height || 0;
   const mimeType = pickMimeType(Boolean(audioTrack));
-  const options = { videoBitsPerSecond: videoBitrate(width, height) };
+  const videoBitsPerSecond = videoBitrate(width, height, quality);
+  const options = { videoBitsPerSecond };
   if (mimeType) options.mimeType = mimeType;
   if (audioTrack) options.audioBitsPerSecond = AUDIO_BITRATE;
 
@@ -171,7 +202,15 @@ async function start() {
   });
 
   mediaRecorder.start(TIMESLICE_MS);
-  api.started({ mimeType: mediaRecorder.mimeType || mimeType || "video/webm" });
+  api.started({
+    mimeType: mediaRecorder.mimeType || mimeType || "video/webm",
+    quality,
+    captureWidth,
+    captureHeight,
+    outputWidth: width,
+    outputHeight: height,
+    videoBitsPerSecond: mediaRecorder.videoBitsPerSecond || videoBitsPerSecond,
+  });
 }
 
 api.onCommand((command) => {

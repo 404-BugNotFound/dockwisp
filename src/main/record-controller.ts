@@ -6,14 +6,21 @@ import {
   ipcMain,
   screen,
   session,
+  shell,
   type DesktopCapturerSource,
 } from "electron";
 import { createWriteStream, type WriteStream } from "node:fs";
 import { copyFile, rename, rm } from "node:fs/promises";
 import { randomBytes } from "node:crypto";
 import path from "node:path";
+import { diagLog } from "./diag-log";
+import type { RecordQuality } from "./settings";
+
+export type { RecordQuality } from "./settings";
 
 export type RecordAudioMode = "none" | "system" | "system+mic";
+
+const RECORD_QUALITIES: readonly RecordQuality[] = ["standard", "high", "ultra"];
 
 export interface RecordRect {
   /** Region origin/size in physical pixels relative to the display (same as LongCaptureRect). */
@@ -32,6 +39,10 @@ export interface RecordStartOptions {
 export interface RecordControllerOptions {
   /** Called whenever isRecording() flips. */
   onStateChange?: (recording: boolean) => void;
+  /** Read at each start; defaults to "high". */
+  getQuality?: () => RecordQuality;
+  /** Offered after a successful save ("在视频工具箱中打开"). */
+  openInVideoEditor?: (filePath: string) => void;
 }
 
 /** Sent to the hidden recorder page; crop is in physical pixels relative to the display. */
@@ -41,6 +52,7 @@ interface RecorderConfig {
   displayHeight: number;
   fullScreen: boolean;
   audio: RecordAudioMode;
+  quality: RecordQuality;
 }
 
 type Phase = "idle" | "starting" | "recording" | "stopping" | "saving";
@@ -143,6 +155,7 @@ export class RecordController {
         displayHeight: displayRect.height,
         fullScreen,
         audio: opts.audio,
+        quality: this.readQuality(),
       };
       this.source = await this.findSource(opts.display);
       this.bindIpc();
@@ -195,6 +208,15 @@ export class RecordController {
     this.phase = phase;
     const now = this.isRecording();
     if (was !== now) this.options.onStateChange?.(now);
+  }
+
+  private readQuality(): RecordQuality {
+    try {
+      const value = this.options.getQuality?.();
+      return value && RECORD_QUALITIES.includes(value) ? value : "high";
+    } catch {
+      return "high";
+    }
   }
 
   private clampRect(rect: RecordRect, maxWidth: number, maxHeight: number): RecordRect {
@@ -461,6 +483,7 @@ export class RecordController {
         ? (info as { mimeType: string }).mimeType
         : "";
     this.ext = mimeType.startsWith("video/mp4") ? "mp4" : "webm";
+    this.logStartInfo(info, mimeType);
     const suffix = `${Date.now()}-${randomBytes(4).toString("hex")}`;
     this.tempPath = path.join(app.getPath("temp"), `dockwisp-rec-${suffix}.${this.ext}`);
     this.writeError = null;
@@ -478,6 +501,21 @@ export class RecordController {
     this.startWaiter = null;
     waiter?.resolve();
   };
+
+  private logStartInfo(info: unknown, mimeType: string): void {
+    const raw = info && typeof info === "object" ? (info as Record<string, unknown>) : {};
+    const num = (value: unknown): number =>
+      typeof value === "number" && Number.isFinite(value) ? Math.round(value) : 0;
+    const quality = this.config?.quality ?? "high";
+    diagLog(
+      "recorder",
+      `start quality=${quality} capture=${num(raw.captureWidth)}x${num(raw.captureHeight)} ` +
+        `output=${num(raw.outputWidth)}x${num(raw.outputHeight)} ` +
+        `display=${this.config?.displayWidth ?? 0}x${this.config?.displayHeight ?? 0} ` +
+        `fullScreen=${this.config?.fullScreen ?? false} mime=${mimeType || "(default)"} ` +
+        `videoBps=${num(raw.videoBitsPerSecond)}`,
+    );
+  }
 
   private readonly onChunk = (event: Electron.IpcMainEvent, data: unknown): void => {
     if (!this.isRecorderContents(event.sender) || !this.stream || this.writeError) return;
@@ -572,14 +610,37 @@ export class RecordController {
     await this.closeStream();
     const tempPath = this.tempPath;
     this.tempPath = null;
+    let saved: string | null = null;
     try {
-      if (tempPath && !this.writeError) await this.saveRecording(tempPath);
+      if (tempPath && !this.writeError) saved = await this.saveRecording(tempPath);
     } finally {
       this.reset();
     }
+    // Shown after reset so the prompt never holds the controller in "saving".
+    if (saved) void this.showSavedPrompt(saved);
   }
 
-  private async saveRecording(tempPath: string): Promise<void> {
+  private async showSavedPrompt(filePath: string): Promise<void> {
+    try {
+      const { response } = await dialog.showMessageBox({
+        type: "info",
+        title: "录屏已保存",
+        message: "录屏已保存",
+        detail: filePath,
+        buttons: ["在视频工具箱中打开", "打开所在文件夹", "关闭"],
+        defaultId: 0,
+        cancelId: 2,
+        noLink: true,
+      });
+      if (response === 0) this.options.openInVideoEditor?.(filePath);
+      else if (response === 1) shell.showItemInFolder(filePath);
+    } catch (error) {
+      diagLog("recorder", `saved prompt failed: ${errorMessage(error)}`);
+    }
+  }
+
+  /** Returns the saved path, or null when cancelled or failed. */
+  private async saveRecording(tempPath: string): Promise<string | null> {
     let target: string | undefined;
     try {
       const result = await dialog.showSaveDialog({
@@ -593,7 +654,7 @@ export class RecordController {
       });
       if (result.canceled || !result.filePath) {
         await rm(tempPath, { force: true });
-        return;
+        return null;
       }
       target = result.filePath;
       try {
@@ -603,11 +664,13 @@ export class RecordController {
         await copyFile(tempPath, target);
         await rm(tempPath, { force: true });
       }
+      return target;
     } catch (error) {
       dialog.showErrorBox(
         "保存录屏失败",
         `${errorMessage(error)}\n\n临时文件保留在：${tempPath}`,
       );
+      return null;
     }
   }
 

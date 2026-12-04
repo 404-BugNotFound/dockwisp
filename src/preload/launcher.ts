@@ -10,6 +10,8 @@ contextBridge.exposeInMainWorld("dockwisp", {
   installPluginPackage: () => ipcRenderer.invoke("launcher:install-plugin-package"),
   addCustomItem: () => ipcRenderer.invoke("launcher:add-custom-item"),
   addCustomDirectory: () => ipcRenderer.invoke("launcher:add-custom-directory"),
+  /** Resolves to the chosen ffmpeg.exe path, or null when cancelled. */
+  pickFfmpegPath: () => ipcRenderer.invoke("settings:pick-ffmpeg-path"),
   listCustomItems: () => ipcRenderer.invoke("launcher:list-custom-items"),
   removeCustomItem: (filePath: string) =>
     ipcRenderer.invoke("launcher:remove-custom-item", filePath),

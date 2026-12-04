@@ -10,6 +10,8 @@ export interface TranslationSettings {
 
 export type ThemePreference = "system" | "light" | "dark";
 
+export type RecordQuality = "standard" | "high" | "ultra";
+
 export interface AppSettings {
   hotkey: string;
   screenshotHotkey: string;
@@ -27,6 +29,10 @@ export interface AppSettings {
   panelTransparency: number;
   /** Where files sent from a phone are saved; empty means Downloads\Dockwisp. */
   lanReceiveDirectory: string;
+  /** Screen recording bitrate tier. */
+  recordQuality: RecordQuality;
+  /** ffmpeg.exe used by the video toolbox; empty means auto-detect. */
+  ffmpegPath: string;
 }
 
 export const DEFAULT_SETTINGS: AppSettings = {
@@ -49,9 +55,12 @@ export const DEFAULT_SETTINGS: AppSettings = {
   windowDragEnabled: true,
   panelTransparency: 12,
   lanReceiveDirectory: "",
+  recordQuality: "high",
+  ffmpegPath: "",
 };
 
 const THEME_VALUES = new Set<ThemePreference>(["system", "light", "dark"]);
+const RECORD_QUALITY_VALUES = new Set<RecordQuality>(["standard", "high", "ultra"]);
 
 const PINNED_KINDS = new Set<PinnedMatch["kind"]>(["app", "plugin", "builtin", "file"]);
 const PINNED_LIMIT = 50;
@@ -153,6 +162,12 @@ function normalizeSettings(value: Partial<AppSettings>): AppSettings {
         : DEFAULT_SETTINGS.panelTransparency,
     lanReceiveDirectory:
       typeof value.lanReceiveDirectory === "string" ? value.lanReceiveDirectory.trim() : "",
+    recordQuality:
+      typeof value.recordQuality === "string" &&
+      RECORD_QUALITY_VALUES.has(value.recordQuality as RecordQuality)
+        ? (value.recordQuality as RecordQuality)
+        : DEFAULT_SETTINGS.recordQuality,
+    ffmpegPath: typeof value.ffmpegPath === "string" ? value.ffmpegPath.trim() : "",
   };
 }
 

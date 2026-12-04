@@ -2,9 +2,19 @@ import { contextBridge, ipcRenderer } from "electron";
 
 type RecorderCommand = "pause" | "resume" | "stop";
 
+interface RecorderStartedInfo {
+  mimeType: string;
+  quality?: string;
+  captureWidth?: number;
+  captureHeight?: number;
+  outputWidth?: number;
+  outputHeight?: number;
+  videoBitsPerSecond?: number;
+}
+
 contextBridge.exposeInMainWorld("recorder", {
   getConfig: () => ipcRenderer.invoke("recorder:get-config"),
-  started: (info: { mimeType: string }) => ipcRenderer.send("recorder:started", info),
+  started: (info: RecorderStartedInfo) => ipcRenderer.send("recorder:started", info),
   chunk: (data: Uint8Array) => ipcRenderer.send("recorder:chunk", data),
   state: (paused: boolean) => ipcRenderer.send("recorder:state", paused),
   stopped: () => ipcRenderer.send("recorder:stopped"),

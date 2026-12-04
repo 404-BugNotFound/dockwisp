@@ -81,6 +81,23 @@ export const BUILTIN_FEATURES: BuiltinFeature[] = [
     title: "局域网互传",
     keywords: ["互传", "传文件", "文件互传", "手机传输", "发送到手机", "手机", "lan", "transfer", "airdrop"],
   },
+  {
+    id: "builtin:video-editor",
+    title: "视频工具箱",
+    keywords: [
+      "视频工具箱",
+      "视频处理",
+      "视频剪辑",
+      "剪辑视频",
+      "裁剪视频",
+      "视频裁剪",
+      "打码",
+      "视频打码",
+      "视频转gif",
+      "video",
+      "video editor",
+    ],
+  },
 ];
 
 /** Precompute the search forms for every title + keyword once at load time. */

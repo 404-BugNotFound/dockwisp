@@ -59,6 +59,8 @@ import { registerUpdater } from "./updater";
 import { diagLog } from "./diag-log";
 import { HostsController } from "./hosts-controller";
 import { DiffController } from "./diff-controller";
+import { isVideoFile, registerVideoMediaScheme, VideoEditorController } from "./video-editor-controller";
+import { verifyFfmpeg } from "./ffmpeg";
 import { ConvertController } from "./convert-controller";
 import { LanTransferController } from "./lan-transfer-controller";
 import { isConvertibleFile } from "../core/file-convert";
@@ -974,6 +976,12 @@ const LAN_TRANSFER_ICON_URL =
     '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#8a8f9f" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="2.5" y="5" width="11" height="8" rx="1.2"/><path d="M5.5 16h5"/><rect x="16" y="7" width="5.5" height="11" rx="1.2"/><path d="M18 15.5h1.5"/></svg>',
   );
 
+const VIDEO_EDITOR_ICON_URL =
+  "data:image/svg+xml," +
+  encodeURIComponent(
+    '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#8a8f9f" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="5" width="18" height="14" rx="2"/><path d="M3 9h18M7 5v4M12 5v4M17 5v4"/><path d="m10.5 12 4 2.5-4 2.5z"/></svg>',
+  );
+
 /**
  * Presentation + action metadata for each built-in feature id, keyed to the
  * ids in src/core/builtin-features.ts. `builtinMatches` looks a feature up here
@@ -1050,6 +1058,13 @@ const BUILTIN_FEATURE_META: Record<string, BuiltinFeatureMeta> = {
     subtitle: "扫码在手机与电脑之间互传文件",
     payload: "",
     iconUrl: LAN_TRANSFER_ICON_URL,
+  },
+  "builtin:video-editor": {
+    action: "video-editor",
+    title: "视频工具箱",
+    subtitle: "剪切 · 裁剪 · 打码 · 调速 · 导出 MP4 / GIF / MP3",
+    payload: "",
+    iconUrl: VIDEO_EDITOR_ICON_URL,
   },
 };
 
@@ -1350,6 +1365,8 @@ async function createTray(): Promise<void> {
   );
   tray.on("click", () => summonLauncher());
 }
+
+registerVideoMediaScheme();
 
 void app.whenReady().then(async () => {
   const smokeTest = process.argv.includes("--smoke-test");
@@ -1856,7 +1873,10 @@ void app.whenReady().then(async () => {
     }
   };
 
-  const screenshotController = new ScreenshotController(launcher, settingsStore, helper);
+  const videoEditor = new VideoEditorController(settingsStore);
+  const screenshotController = new ScreenshotController(launcher, settingsStore, helper, {
+    openInVideoEditor: (filePath: string) => videoEditor.open(filePath),
+  });
   screenshot = screenshotController;
   const hostsController = new HostsController(settingsStore);
   const diffController = new DiffController(settingsStore);
@@ -1885,6 +1905,7 @@ void app.whenReady().then(async () => {
     else if (id === "builtin:convert") convertController.open();
     else if (id === "builtin:translate-window") translateWindow.open();
     else if (id === "builtin:lan-transfer") lanTransfer.open();
+    else if (id === "builtin:video-editor") videoEditor.open();
   });
   const previewController = new PreviewController(settingsStore, () => {
     // Closing a preview returns to the existing file results instead of
@@ -1962,6 +1983,15 @@ void app.whenReady().then(async () => {
         featureCount: 1,
         builtin: true,
         iconUrl: LAN_TRANSFER_ICON_URL,
+      },
+      {
+        id: "builtin:video-editor",
+        name: "视频工具箱",
+        description: "剪切、裁剪、打码、调速，导出 MP4 / GIF / MP3（需要 ffmpeg）",
+        version: "内置",
+        featureCount: 1,
+        builtin: true,
+        iconUrl: VIDEO_EDITOR_ICON_URL,
       },
       ...installed,
     ];
@@ -2127,6 +2157,19 @@ void app.whenReady().then(async () => {
           score: 1_100,
           payload: JSON.stringify(sendable),
           iconUrl: LAN_TRANSFER_ICON_URL,
+        });
+      }
+      const videoFile = input.data.find((file) => file.isFile && isVideoFile(file.path));
+      if (videoFile) {
+        matches.push({
+          id: "builtin:video-editor",
+          kind: "builtin",
+          action: "video-editor",
+          title: "用视频工具箱打开",
+          subtitle: "剪切 · 裁剪 · 打码 · 调速 · 导出 MP4 / GIF / MP3",
+          score: 1_270,
+          payload: videoFile.path,
+          iconUrl: VIDEO_EDITOR_ICON_URL,
         });
       }
       const pluginFileMatches = searchCommands(commands, input, 30);
@@ -2326,6 +2369,11 @@ void app.whenReady().then(async () => {
           // Keyword-triggered entry carries no files.
         }
         lanTransfer.open(files);
+        return { ok: true, hide: true };
+      }
+      if (match.action === "video-editor") {
+        launcher?.hide();
+        videoEditor.open(match.payload || undefined);
         return { ok: true, hide: true };
       }
       if (match.action === "focus-window") {
@@ -2681,7 +2729,27 @@ void app.whenReady().then(async () => {
       await applyHotkeys(next, helper, helperReady);
     }
     if (previous.launchAtLogin !== next.launchAtLogin) applyLoginSetting(next);
+    if (previous.theme !== next.theme) videoEditor.sendTheme();
     return { ...next, registeredHotkey, registeredScreenshotHotkey };
+  });
+  ipcMain.handle("settings:pick-ffmpeg-path", async () => {
+    const result = await withLauncherDialog(() => dialog.showOpenDialog(launcher!, {
+      title: "选择 ffmpeg.exe",
+      properties: ["openFile"],
+      filters: [{ name: "ffmpeg", extensions: ["exe"] }],
+    }));
+    if (result.canceled || !result.filePaths[0]) return null;
+    const chosen = result.filePaths[0];
+    if (!(await verifyFfmpeg(chosen))) {
+      await withLauncherDialog(() => dialog.showMessageBox(launcher!, {
+        type: "warning",
+        title: "无法使用",
+        message: "所选文件不是可用的 ffmpeg",
+        detail: chosen,
+      }));
+      return null;
+    }
+    return chosen;
   });
   ipcMain.handle("launcher:add-plugin-directory", async () => {
     const result = await withLauncherDialog(() => dialog.showOpenDialog(launcher!, {

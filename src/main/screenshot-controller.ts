@@ -181,12 +181,15 @@ export class ScreenshotController {
   private longSession: LongCaptureSession | null = null;
   private readonly recorder = new RecordController({
     onStateChange: () => this.sendRecordState(),
+    getQuality: () => this.settings.get().recordQuality,
+    openInVideoEditor: (filePath) => this.recordOptions?.openInVideoEditor?.(filePath),
   });
 
   constructor(
     private readonly launcher: BrowserWindow,
     private readonly settings: SettingsStore,
     private readonly helper?: MouseHelper,
+    private readonly recordOptions?: { openInVideoEditor?: (filePath: string) => void },
   ) {
     this.registerIpc();
     // Prewarm the overlay on the next tick so the first hotkey press does not

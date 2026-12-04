@@ -190,6 +190,29 @@
           <div id="custom-items-empty" class="custom-items-empty">尚未添加本地应用或索引目录</div>
         </article>
 
+        <article class="setting-card record-settings-card">
+          <div class="card-heading">
+            <span class="card-icon">●</span>
+            <div><h2>录屏与视频</h2><p>录屏画质与视频工具箱</p></div>
+          </div>
+          <label>
+            <span>录屏画质 <small>越高越清晰，文件越大</small></span>
+            <select id="record-quality">
+              <option value="standard">标准 · 最高 16 Mbps</option>
+              <option value="high">高 · 最高 30 Mbps</option>
+              <option value="ultra">极高 · 最高 50 Mbps</option>
+            </select>
+          </label>
+          <label>
+            <span>FFmpeg 路径 <small>留空则自动查找</small></span>
+            <input id="ffmpeg-path" type="text" placeholder="C:\ffmpeg\bin\ffmpeg.exe" spellcheck="false" autocomplete="off" />
+          </label>
+          <div class="position-row">
+            <span><strong>选择 ffmpeg.exe</strong><small>视频工具箱使用</small></span>
+            <button id="browse-ffmpeg" class="soft-button" type="button">浏览…</button>
+          </div>
+        </article>
+
         <article class="setting-card update-card full-width">
           <div class="card-heading">
             <span class="card-icon">⬆</span>
