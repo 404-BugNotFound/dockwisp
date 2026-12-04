@@ -20,7 +20,7 @@ import { ocrResizeDimensions, recognizeImageFile, recognizeImageLayout, warmupOc
 import { SettingsStore } from "./settings";
 import { PinWindowManager, type PinPayload } from "./pin-window";
 import { LongCaptureSession, type LongCaptureRect } from "./long-capture";
-import { RecordController, type RecordAudioMode } from "./record-controller";
+import { RecordController, type OpenInVideoEditor, type RecordAudioMode } from "./record-controller";
 
 const RECORD_AUDIO_MODES: ReadonlySet<string> = new Set(["none", "system", "system+mic"]);
 // Wait after hiding the overlay so the compositor drops it before capture starts.
@@ -182,14 +182,14 @@ export class ScreenshotController {
   private readonly recorder = new RecordController({
     onStateChange: () => this.sendRecordState(),
     getQuality: () => this.settings.get().recordQuality,
-    openInVideoEditor: (filePath) => this.recordOptions?.openInVideoEditor?.(filePath),
+    openInVideoEditor: (filePath, opts) => this.recordOptions?.openInVideoEditor?.(filePath, opts),
   });
 
   constructor(
     private readonly launcher: BrowserWindow,
     private readonly settings: SettingsStore,
     private readonly helper?: MouseHelper,
-    private readonly recordOptions?: { openInVideoEditor?: (filePath: string) => void },
+    private readonly recordOptions?: { openInVideoEditor?: OpenInVideoEditor },
   ) {
     this.registerIpc();
     // Prewarm the overlay on the next tick so the first hotkey press does not

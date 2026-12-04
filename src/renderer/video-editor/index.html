@@ -30,6 +30,23 @@
       </div>
     </header>
 
+    <div id="recBar" class="rec-bar" role="region" aria-label="刚录制的视频" hidden>
+      <span class="rec-badge"><span class="rec-dot" aria-hidden="true"></span>刚录制的视频</span>
+      <span id="recText" class="rec-text">还没有保存。可以原样保存，也可以剪辑后在下方导出</span>
+
+      <span id="recActions" class="rec-actions">
+        <button id="recReveal" class="soft-button small" type="button" hidden>打开所在文件夹</button>
+        <button id="recDiscard" class="soft-button small danger" type="button" title="删除这段录屏并关闭窗口">丢弃</button>
+        <button id="recSave" class="soft-button small primary" type="button" title="不做任何处理，直接保存录屏文件">保存录屏</button>
+      </span>
+
+      <span id="recConfirm" class="rec-actions rec-confirm" hidden>
+        <span class="rec-confirm-text">丢弃后无法恢复，确定吗？</span>
+        <button id="recConfirmNo" class="soft-button small" type="button">取消</button>
+        <button id="recConfirmYes" class="soft-button small danger solid" type="button">确定丢弃</button>
+      </span>
+    </div>
+
     <div id="ffBanner" class="banner" role="status" hidden>
       <span class="banner-icon" aria-hidden="true">
         <svg viewBox="0 0 24 24"><path d="M12 3l9.5 17h-19z"/><path d="M12 10v4.5M12 17.6v.2"/></svg>

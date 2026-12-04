@@ -41,9 +41,19 @@ export interface RecordControllerOptions {
   onStateChange?: (recording: boolean) => void;
   /** Read at each start; defaults to "high". */
   getQuality?: () => RecordQuality;
-  /** Offered after a successful save ("在视频工具箱中打开"). */
-  openInVideoEditor?: (filePath: string) => void;
+  /**
+   * When set, a finished recording opens straight in the video toolbox, which
+   * then owns the temp file (save / discard). Without it a save dialog is shown.
+   */
+  openInVideoEditor?: OpenInVideoEditor;
 }
+
+export interface RecordingHandoff {
+  /** Suggested file name for saving, including the extension. */
+  defaultName: string;
+}
+
+export type OpenInVideoEditor = (filePath: string, opts?: { recording?: RecordingHandoff }) => void;
 
 /** Sent to the hidden recorder page; crop is in physical pixels relative to the display. */
 interface RecorderConfig {
@@ -610,14 +620,26 @@ export class RecordController {
     await this.closeStream();
     const tempPath = this.tempPath;
     this.tempPath = null;
+    const openInEditor = this.options.openInVideoEditor;
+    const handoff = Boolean(tempPath && !this.writeError && openInEditor);
+    const defaultName = defaultFileName(this.ext);
     let saved: string | null = null;
     try {
-      if (tempPath && !this.writeError) saved = await this.saveRecording(tempPath);
+      if (tempPath && !this.writeError && !openInEditor) saved = await this.saveRecording(tempPath);
     } finally {
       this.reset();
     }
-    // Shown after reset so the prompt never holds the controller in "saving".
-    if (saved) void this.showSavedPrompt(saved);
+    // Run after reset so the editor never holds the controller in "saving".
+    if (handoff && tempPath && openInEditor) {
+      try {
+        openInEditor(tempPath, { recording: { defaultName } });
+      } catch (error) {
+        diagLog("recorder", `open in video editor failed: ${errorMessage(error)} temp=${tempPath}`);
+        dialog.showErrorBox("打开视频工具箱失败", `${errorMessage(error)}\n\n临时文件保留在：${tempPath}`);
+      }
+    } else if (saved) {
+      void this.showSavedPrompt(saved);
+    }
   }
 
   private async showSavedPrompt(filePath: string): Promise<void> {
@@ -627,13 +649,12 @@ export class RecordController {
         title: "录屏已保存",
         message: "录屏已保存",
         detail: filePath,
-        buttons: ["在视频工具箱中打开", "打开所在文件夹", "关闭"],
+        buttons: ["打开所在文件夹", "关闭"],
         defaultId: 0,
-        cancelId: 2,
+        cancelId: 1,
         noLink: true,
       });
-      if (response === 0) this.options.openInVideoEditor?.(filePath);
-      else if (response === 1) shell.showItemInFolder(filePath);
+      if (response === 0) shell.showItemInFolder(filePath);
     } catch (error) {
       diagLog("recorder", `saved prompt failed: ${errorMessage(error)}`);
     }

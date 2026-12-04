@@ -94,6 +94,15 @@ const ui = {
   errorBack: $("errorBack"),
   retryBtn: $("retryBtn"),
   toast: $("toast"),
+  recBar: $("recBar"),
+  recText: $("recText"),
+  recActions: $("recActions"),
+  recReveal: $("recReveal"),
+  recDiscard: $("recDiscard"),
+  recSave: $("recSave"),
+  recConfirm: $("recConfirm"),
+  recConfirmNo: $("recConfirmNo"),
+  recConfirmYes: $("recConfirmYes"),
 };
 
 const RATIOS = { free: 0, "16:9": 16 / 9, "4:3": 4 / 3, "1:1": 1, "9:16": 9 / 16 };
@@ -1306,8 +1315,10 @@ function renderSummary() {
 
 function renderInfo() {
   const info = state.info || {};
-  ui.fileLine.textContent = state.path ? info.name || baseName(state.path) : "剪切、裁剪、打码，导出为 MP4 / GIF / MP3";
-  ui.fileLine.title = state.path || "";
+  const recName = rec.active && rec.defaultName ? rec.defaultName : "";
+  ui.fileLine.textContent = state.path ? recName || info.name || baseName(state.path) : "剪切、裁剪、打码，导出为 MP4 / GIF / MP3";
+  // Don't expose the temp file path of a recording.
+  ui.fileLine.title = state.path ? (recName || state.path) : "";
   ui.infoChips.textContent = "";
   const chips = [];
   if (state.W && state.H) chips.push([`${state.W} × ${state.H}`, "分辨率"]);
@@ -1415,6 +1426,9 @@ async function loadFile(path) {
   ui.video.load();
   state.path = path;
   state.info = { path, name: baseName(path) };
+  // Every newly opened file starts as "not a recording" until the main process says otherwise.
+  applyRecording(null);
+  refreshRecording(token);
 
   ui.empty.hidden = true;
   ui.workspace.hidden = false;
@@ -1506,6 +1520,140 @@ window.addEventListener("drop", (event) => {
     return;
   }
   loadFile(path);
+});
+
+// --- Recording session ----------------------------------------------------------
+/*
+ * When the window was opened right after a screen recording, the video is a
+ * temp file. The user decides here: save it as-is (no ffmpeg needed), discard
+ * it, or edit and export. Without getRecordingState this is never a recording.
+ */
+
+let rec = { active: false };
+let recBusy = false;
+
+function normalizeRecording(s) {
+  if (!s || typeof s !== "object" || !s.active) return { active: false };
+  return {
+    active: true,
+    defaultName: typeof s.defaultName === "string" ? s.defaultName : "",
+    saved: !!s.saved,
+    savedPath: typeof s.savedPath === "string" ? s.savedPath : "",
+  };
+}
+
+function applyRecording(s) {
+  const next = normalizeRecording(s);
+  if (!next.active) setDiscardConfirm(false);
+  rec = next;
+  renderRecording();
+  renderInfo();
+}
+
+async function refreshRecording(token) {
+  if (typeof api.getRecordingState !== "function") return;
+  try {
+    const s = await api.getRecordingState();
+    if (token !== loadToken) return;
+    applyRecording(s);
+  } catch {
+    if (token === loadToken) applyRecording(null);
+  }
+}
+
+function setDiscardConfirm(on) {
+  ui.recConfirm.hidden = !on;
+  ui.recActions.hidden = on;
+  if (on) ui.recConfirmNo.focus();
+}
+
+function renderRecording() {
+  ui.recBar.hidden = !rec.active;
+  ui.exportBtn.textContent = rec.active ? "编辑后导出" : "导出";
+  if (!rec.active) return;
+
+  ui.recBar.classList.toggle("saved", rec.saved);
+  ui.recText.textContent = "";
+  if (rec.saved && rec.savedPath) {
+    ui.recText.append("已保存到 ");
+    const b = el("b", null, rec.savedPath);
+    ui.recText.appendChild(b);
+    ui.recText.title = rec.savedPath;
+  } else if (rec.saved) {
+    ui.recText.textContent = "已保存";
+    ui.recText.title = "";
+  } else {
+    ui.recText.append("还没有保存");
+    ui.recText.appendChild(el("span", "rec-hint", "。可以原样保存，也可以剪辑后点下方“编辑后导出”"));
+    ui.recText.title = "";
+  }
+
+  ui.recReveal.hidden = !(rec.saved && rec.savedPath);
+  ui.recSave.textContent = recBusy ? "正在保存…" : rec.saved ? "另存一份" : "保存录屏";
+  ui.recSave.title = rec.saved ? "再保存一份录屏原文件" : "不做任何处理，直接保存录屏文件";
+  ui.recSave.classList.toggle("primary", !rec.saved);
+  ui.recSave.disabled = recBusy || typeof api.saveRecording !== "function";
+  // The export reads the temp file, so it can't be deleted mid-export.
+  ui.recDiscard.disabled = recBusy || state.exporting || typeof api.discardRecording !== "function";
+  ui.recDiscard.title = state.exporting ? "正在导出，请先取消导出" : "删除这段录屏并关闭窗口";
+}
+
+ui.recSave.addEventListener("click", async () => {
+  if (recBusy || typeof api.saveRecording !== "function") return;
+  recBusy = true;
+  renderRecording();
+  let result;
+  try {
+    result = await api.saveRecording();
+  } catch (error) {
+    result = { ok: false, error: (error && error.message) || String(error) };
+  }
+  recBusy = false;
+  if (result && result.ok) {
+    // onRecordingState will normally follow; update now so the UI never lags.
+    rec = { ...rec, saved: true, savedPath: result.path || rec.savedPath };
+    showToast("录屏已保存");
+  } else if (!(result && result.canceled)) {
+    showToast(`保存失败：${(result && result.error) || "未知错误"}`);
+  }
+  renderRecording();
+});
+
+ui.recReveal.addEventListener("click", () => {
+  if (rec.savedPath) call("showInFolder", rec.savedPath);
+});
+
+ui.recDiscard.addEventListener("click", () => {
+  if (ui.recDiscard.disabled) return;
+  setDiscardConfirm(true);
+});
+ui.recConfirmNo.addEventListener("click", () => setDiscardConfirm(false));
+ui.recConfirmYes.addEventListener("click", async () => {
+  if (recBusy || state.exporting) return;
+  recBusy = true;
+  ui.recConfirmYes.disabled = true;
+  ui.recConfirmNo.disabled = true;
+  pauseVideo();
+  // Release the file handle before the main process deletes it.
+  ui.video.removeAttribute("src");
+  ui.video.load();
+  try {
+    await api.discardRecording();
+  } catch (error) {
+    showToast(`丢弃失败：${(error && error.message) || String(error)}`);
+    // Window stays open: restore the preview.
+    if (state.path) {
+      try {
+        ui.video.src = call("toMediaUrl", state.path) || "";
+        ui.video.load();
+      } catch { /* preview stays empty */ }
+    }
+  }
+  recBusy = false;
+  ui.recConfirmYes.disabled = false;
+  ui.recConfirmNo.disabled = false;
+  setDiscardConfirm(false);
+  renderRecording();
 });
 
 // --- ffmpeg -------------------------------------------------------------------
@@ -1639,6 +1787,8 @@ async function startExport() {
   ui.progressPct.textContent = "";
   ui.cancelBtn.disabled = false;
   showExportState("running");
+  setDiscardConfirm(false);
+  renderRecording();
 
   let result;
   try {
@@ -1650,6 +1800,7 @@ async function startExport() {
   state.exporting = false;
   ui.workspace.inert = false;
   ui.openFile.disabled = false;
+  renderRecording();
 
   if (result && result.ok) {
     state.lastOutput = result.outputPath;
@@ -1720,6 +1871,11 @@ window.addEventListener("keydown", (event) => {
   if (event.key === "Escape") {
     if (drag || trackDrag) return;
     if (state.exporting) return;
+    if (!ui.recConfirm.hidden) {
+      event.preventDefault();
+      setDiscardConfirm(false);
+      return;
+    }
     if (state.tool !== "none") {
       event.preventDefault();
       setTool("none");
@@ -1829,6 +1985,7 @@ ro.observe(ui.track);
 
 if (typeof api.onProgress === "function") api.onProgress(onProgress);
 if (typeof api.onOpenFile === "function") api.onOpenFile((path) => path && loadFile(path));
+if (typeof api.onRecordingState === "function") api.onRecordingState((s) => applyRecording(s));
 
 renderOutput();
 renderInfo();

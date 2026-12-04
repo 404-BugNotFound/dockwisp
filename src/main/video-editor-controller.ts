@@ -1,4 +1,5 @@
 import {
+  app,
   BrowserWindow,
   dialog,
   ipcMain,
@@ -8,10 +9,11 @@ import {
   session,
   shell,
 } from "electron";
-import { createReadStream, existsSync, statSync } from "node:fs";
-import { rm } from "node:fs/promises";
+import { createReadStream, existsSync, rmSync, statSync } from "node:fs";
+import { copyFile, rm } from "node:fs/promises";
 import path from "node:path";
 import { Readable } from "node:stream";
+import { diagLog } from "./diag-log";
 import {
   buildExportArgs,
   locateFfmpeg,
@@ -151,6 +153,60 @@ function sanitizeJob(payload: unknown): VideoExportJob | null {
 
 type ExportResult = { ok: true; outputPath: string } | { ok: false; canceled: true } | { ok: false; error: string };
 
+export type SaveRecordingResult = { ok: true; path: string } | { ok: false; canceled: true } | { ok: false; error: string };
+
+export interface RecordingState {
+  active: boolean;
+  defaultName?: string;
+  saved?: boolean;
+  savedPath?: string;
+}
+
+export interface OpenVideoOptions {
+  /** Set when filePath is a fresh screen recording's temp file owned by the editor. */
+  recording?: { defaultName: string };
+}
+
+/** A recording handed over by the recorder; the editor owns its temp file. */
+interface RecordingSession {
+  tempPath: string;
+  key: string;
+  defaultName: string;
+  saved: boolean;
+  savedPath?: string;
+  exported: boolean;
+}
+
+function errorText(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+const REMOVE_ATTEMPTS = 5;
+const REMOVE_RETRY_MS = 200;
+
+/**
+ * Deletes a file, retrying a few times: on Windows the file may still be held
+ * briefly (EBUSY / EPERM) after the <video> element released it. Never throws.
+ */
+export async function removeWithRetry(
+  filePath: string,
+  attempts = REMOVE_ATTEMPTS,
+  delayMs = REMOVE_RETRY_MS,
+): Promise<boolean> {
+  let lastError: unknown = null;
+  for (let attempt = 0; attempt < attempts; attempt += 1) {
+    try {
+      await rm(filePath, { force: true });
+      return true;
+    } catch (error) {
+      lastError = error;
+      if (attempt < attempts - 1) await new Promise((resolve) => setTimeout(resolve, delayMs));
+    }
+  }
+  diagLog("video-editor", `remove recording temp failed: ${errorText(lastError)} path=${filePath}`);
+  return false;
+}
+
 /**
  * Owns the single "视频工具箱" window: file picking, probing, previews through
  * a restricted dockwisp-media: protocol and ffmpeg exports with progress.
@@ -162,27 +218,238 @@ export class VideoEditorController {
   /** Files the window may stream: probed, picked, dropped or opened by main. */
   private readonly allowed = new Set<string>();
   private readonly probed = new Map<string, MediaInfo>();
-  private running: { task: RunningExport; outputPath: string; canceled: boolean } | null = null;
+  private running: {
+    task: RunningExport;
+    outputPath: string;
+    inputKey: string;
+    canceled: boolean;
+    done: Promise<unknown>;
+  } | null = null;
   private protocolRegistered = false;
+  private recording: RecordingSession | null = null;
+  /** Set once the user has agreed to close (or nothing needed asking). */
+  private closeConfirmed = false;
+  private prompting = false;
+  private quitting = false;
 
   constructor(private readonly settings: SettingsStore) {
     this.registerIpc();
     nativeTheme.on("updated", () => this.sendTheme());
   }
 
-  open(filePath?: string): void {
+  open(filePath?: string, opts?: OpenVideoOptions): void {
+    void this.openAsync(filePath, opts).catch((error: unknown) => {
+      diagLog("video-editor", `open failed: ${errorText(error)}`);
+    });
+  }
+
+  /**
+   * Call from app "before-quit": an unhandled recording's temp file is kept
+   * (and logged) so quitting never loses it; handled ones are removed.
+   */
+  preserveRecordingOnQuit(): void {
+    this.quitting = true;
+    const rec = this.recording;
+    if (!rec) return;
+    this.recording = null;
+    if (this.isUnhandled(rec)) {
+      diagLog("video-editor", `quit with unsaved recording kept at: ${rec.tempPath}`);
+      return;
+    }
+    try {
+      rmSync(rec.tempPath, { force: true });
+    } catch (error) {
+      diagLog("video-editor", `remove recording temp failed: ${errorText(error)} path=${rec.tempPath}`);
+    }
+  }
+
+  private async openAsync(filePath?: string, opts?: OpenVideoOptions): Promise<void> {
     const file = filePath && existsSync(filePath) ? path.resolve(filePath) : null;
-    if (file) this.allowed.add(normalizeKey(file));
     const existing = this.window && !this.window.isDestroyed() ? this.window : null;
-    if (existing && this.loaded && file) {
-      existing.webContents.send("video-editor:open-file", file);
+    const incoming = file && opts?.recording ? opts.recording : null;
+
+    // Switching away from an unhandled recording: ask first.
+    if (existing && file && this.recording && this.recording.key !== normalizeKey(file)) {
+      const proceed = await this.confirmLeaveRecording(existing, incoming ? "new-recording" : "open-file");
+      if (!proceed) {
+        if (incoming) {
+          // Keep the new recording's temp file rather than losing it.
+          diagLog("video-editor", `new recording not opened, kept at: ${file}`);
+          void dialog.showMessageBox(existing, {
+            type: "info",
+            title: "新录屏未打开",
+            message: "新录屏未打开，临时文件已保留",
+            detail: file,
+            noLink: true,
+          });
+        }
+        return;
+      }
+      await this.dropRecording();
+    }
+
+    if (file) this.allowed.add(normalizeKey(file));
+    if (incoming && file) {
+      this.recording = {
+        tempPath: file,
+        key: normalizeKey(file),
+        defaultName: incoming.defaultName,
+        saved: false,
+        exported: false,
+      };
+      this.closeConfirmed = false;
+    }
+    const current = this.window && !this.window.isDestroyed() ? this.window : null;
+    if (current && this.loaded && file) {
+      this.sendRecordingState();
+      current.webContents.send("video-editor:open-file", file);
     } else if (file) {
       this.pendingFile = file;
     }
-    const window = existing ?? this.createWindow();
+    const window = current ?? this.createWindow();
     if (window.isMinimized()) window.restore();
     window.show();
     window.focus();
+  }
+
+  // ---------------------------------------------------------------- recording session
+
+  private isUnhandled(rec: RecordingSession): boolean {
+    return !rec.saved && !rec.exported;
+  }
+
+  private recordingState(): RecordingState {
+    const rec = this.recording;
+    if (!rec) return { active: false };
+    return {
+      active: true,
+      defaultName: rec.defaultName,
+      saved: rec.saved,
+      ...(rec.savedPath ? { savedPath: rec.savedPath } : {}),
+    };
+  }
+
+  private sendRecordingState(): void {
+    if (this.window && !this.window.isDestroyed() && this.loaded) {
+      this.window.webContents.send("video-editor:recording-state", this.recordingState());
+    }
+  }
+
+  /**
+   * Asks what to do with an unhandled recording before it goes away.
+   * Resolves true when it is fine to continue (saved or discarded).
+   */
+  private async confirmLeaveRecording(
+    window: BrowserWindow,
+    reason: "close" | "open-file" | "new-recording",
+  ): Promise<boolean> {
+    const rec = this.recording;
+    if (!rec || !this.isUnhandled(rec)) return true;
+    if (this.prompting) return false;
+    this.prompting = true;
+    try {
+      const detail =
+        reason === "close"
+          ? "关闭视频工具箱后，未保存的录屏将被删除。"
+          : reason === "new-recording"
+            ? "打开新的录屏前，请先处理当前录屏，未保存的录屏将被删除。"
+            : "打开其他文件后，未保存的录屏将被删除。";
+      const { response } = await dialog.showMessageBox(window, {
+        type: "question",
+        title: "录屏尚未保存",
+        message: "当前录屏尚未保存",
+        detail,
+        buttons: ["保存录屏", "丢弃", "取消"],
+        defaultId: 0,
+        cancelId: 2,
+        noLink: true,
+      });
+      if (response === 0) {
+        const result = await this.saveRecording();
+        if (!result.ok && "error" in result) {
+          await dialog.showMessageBox(window, {
+            type: "error",
+            title: "保存录屏失败",
+            message: "保存录屏失败",
+            detail: result.error,
+            noLink: true,
+          });
+        }
+        return result.ok;
+      }
+      return response === 1;
+    } finally {
+      this.prompting = false;
+    }
+  }
+
+  private async saveRecording(): Promise<SaveRecordingResult> {
+    const rec = this.recording;
+    const window = this.window && !this.window.isDestroyed() ? this.window : null;
+    if (!rec) return { ok: false, error: "没有可保存的录屏" };
+    const ext = extOf(rec.tempPath) || extOf(rec.defaultName) || "webm";
+    const name = ext === "mp4" ? "MP4 视频" : ext === "webm" ? "WebM 视频" : "视频";
+    const options: Electron.SaveDialogOptions = {
+      title: "保存录屏",
+      defaultPath: rec.savedPath ?? path.join(app.getPath("videos"), rec.defaultName),
+      filters: [{ name, extensions: [ext] }],
+    };
+    const result = window ? await dialog.showSaveDialog(window, options) : await dialog.showSaveDialog(options);
+    if (result.canceled || !result.filePath) return { ok: false, canceled: true };
+    let target = result.filePath;
+    if (!target.toLowerCase().endsWith(`.${ext}`)) target += `.${ext}`;
+    if (normalizeKey(target) === rec.key) return { ok: false, error: "不能保存到临时文件本身" };
+    try {
+      // copy, not rename: the <video> element may still hold the temp file.
+      await copyFile(rec.tempPath, target);
+    } catch (error) {
+      return { ok: false, error: errorText(error) };
+    }
+    if (this.recording === rec) {
+      rec.saved = true;
+      rec.savedPath = target;
+      this.sendRecordingState();
+    }
+    return { ok: true, path: target };
+  }
+
+  /** Ends the session: stops exports reading it and deletes the temp file. */
+  private async dropRecording(): Promise<void> {
+    const rec = this.recording;
+    if (!rec) return;
+    this.recording = null;
+    this.sendRecordingState();
+    const running = this.running;
+    if (running && running.inputKey === rec.key) {
+      void this.cancelExport();
+      await running.done.catch(() => undefined);
+    }
+    await this.removeTemp(rec);
+  }
+
+  private async removeTemp(rec: RecordingSession): Promise<void> {
+    this.allowed.delete(rec.key);
+    this.probed.delete(rec.key);
+    await removeWithRetry(rec.tempPath);
+  }
+
+  private async discardRecording(): Promise<void> {
+    // Stop any export first and wait for ffmpeg to exit, so it no longer reads the file.
+    const running = this.running;
+    if (running) {
+      void this.cancelExport();
+      await running.done.catch(() => undefined);
+    }
+    const rec = this.recording;
+    this.recording = null;
+    if (rec) await this.removeTemp(rec);
+    const window = this.window;
+    if (window && !window.isDestroyed()) {
+      // Once the window (and its <video>) is gone, try again in case the first pass hit EBUSY.
+      if (rec) window.once("closed", () => void removeWithRetry(rec.tempPath));
+      this.closeConfirmed = true;
+      window.close();
+    }
   }
 
   /** Push the current theme to the window (call after the theme setting changes). */
@@ -278,12 +545,35 @@ export class VideoEditorController {
     });
     this.window = window;
     this.loaded = false;
+    this.closeConfirmed = false;
+    window.on("close", (event) => {
+      if (this.quitting || this.closeConfirmed) return;
+      const rec = this.recording;
+      if (!rec || !this.isUnhandled(rec)) return;
+      event.preventDefault();
+      void this.confirmLeaveRecording(window, "close").then((proceed) => {
+        if (!proceed || window.isDestroyed()) return;
+        this.closeConfirmed = true;
+        window.close();
+      });
+    });
     window.on("closed", () => {
       if (this.window === window) {
         this.window = null;
         this.loaded = false;
         this.pendingFile = null;
-        if (this.running) void this.cancelExport();
+        this.closeConfirmed = false;
+        const running = this.running;
+        if (running) void this.cancelExport();
+        const rec = this.recording;
+        // On quit, preserveRecordingOnQuit() decides what happens to the temp file.
+        if (rec && !this.quitting) {
+          this.recording = null;
+          void (async () => {
+            if (running) await running.done.catch(() => undefined);
+            await this.removeTemp(rec);
+          })();
+        }
       }
     });
     window.webContents.on("will-navigate", (event) => event.preventDefault());
@@ -341,9 +631,13 @@ export class VideoEditorController {
     const parsed = path.parse(job.input);
     const ext = job.format;
     const names: Record<string, string> = { mp4: "MP4 视频", gif: "GIF 动图", mp3: "MP3 音频" };
+    const rec = this.recording && this.recording.key === normalizeKey(job.input) ? this.recording : null;
+    const defaultPath = rec
+      ? path.join(app.getPath("videos"), `${path.parse(rec.defaultName).name}-edited.${ext}`)
+      : path.join(parsed.dir, `${parsed.name}-edited.${ext}`);
     const result = await dialog.showSaveDialog(window, {
       title: "导出",
-      defaultPath: path.join(parsed.dir, `${parsed.name}-edited.${ext}`),
+      defaultPath,
       filters: [{ name: names[ext], extensions: [ext] }],
     });
     if (result.canceled || !result.filePath) return { ok: false, canceled: true };
@@ -368,7 +662,7 @@ export class VideoEditorController {
     } catch (error) {
       return { ok: false, error: error instanceof Error ? error.message : String(error) };
     }
-    const running = { task, outputPath, canceled: false };
+    const running = { task, outputPath, inputKey: normalizeKey(job.input), canceled: false, done: task.promise };
     this.running = running;
     const { code, stderrTail } = await task.promise;
     this.running = null;
@@ -382,6 +676,10 @@ export class VideoEditorController {
       return { ok: false, error: `ffmpeg 导出失败（退出码 ${code}）${lines.length ? `：${lines.slice(-3).join(" ")}` : ""}` };
     }
     if (!window.isDestroyed()) window.webContents.send("video-editor:progress", { percent: 100, timeSec: total });
+    if (rec && this.recording === rec) {
+      rec.exported = true;
+      this.sendRecordingState();
+    }
     return { ok: true, outputPath };
   }
 
@@ -418,8 +716,28 @@ export class VideoEditorController {
       });
       if (result.canceled || !result.filePaths[0]) return null;
       const file = path.resolve(result.filePaths[0]);
+      if (this.recording && this.recording.key !== normalizeKey(file) && this.window) {
+        const proceed = await this.confirmLeaveRecording(this.window, "open-file");
+        if (!proceed) return null;
+        await this.dropRecording();
+      }
       this.allowed.add(normalizeKey(file));
       return file;
+    });
+
+    ipcMain.handle("video-editor:get-recording-state", (event) => {
+      if (!this.fromWindow(event)) return { active: false };
+      return this.recordingState();
+    });
+
+    ipcMain.handle("video-editor:save-recording", async (event): Promise<SaveRecordingResult> => {
+      if (!this.fromWindow(event)) return { ok: false, error: "forbidden" };
+      return this.saveRecording();
+    });
+
+    ipcMain.handle("video-editor:discard-recording", async (event): Promise<void> => {
+      if (!this.fromWindow(event)) return;
+      await this.discardRecording();
     });
 
     ipcMain.handle("video-editor:probe", async (event, filePath: unknown) => {

@@ -2,6 +2,15 @@ import { contextBridge, ipcRenderer, webUtils } from "electron";
 
 const MEDIA_SCHEME = "dockwisp-media";
 
+interface RecordingState {
+  active: boolean;
+  defaultName?: string;
+  saved?: boolean;
+  savedPath?: string;
+}
+
+type SaveRecordingResult = { ok: true; path: string } | { ok: false; canceled: true } | { ok: false; error: string };
+
 contextBridge.exposeInMainWorld("videoEditor", {
   getInitialFile: (): Promise<string | null> => ipcRenderer.invoke("video-editor:get-initial-file"),
   onOpenFile: (callback: (filePath: string) => void) =>
@@ -26,4 +35,9 @@ contextBridge.exposeInMainWorld("videoEditor", {
   onTheme: (callback: (theme: "light" | "dark") => void) =>
     ipcRenderer.on("video-editor:theme", (_event, theme: "light" | "dark") => callback(theme)),
   close: () => ipcRenderer.send("video-editor:close"),
+  getRecordingState: (): Promise<RecordingState> => ipcRenderer.invoke("video-editor:get-recording-state"),
+  onRecordingState: (callback: (state: RecordingState) => void) =>
+    ipcRenderer.on("video-editor:recording-state", (_event, state: RecordingState) => callback(state)),
+  saveRecording: (): Promise<SaveRecordingResult> => ipcRenderer.invoke("video-editor:save-recording"),
+  discardRecording: (): Promise<void> => ipcRenderer.invoke("video-editor:discard-recording"),
 });

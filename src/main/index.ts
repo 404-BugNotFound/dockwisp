@@ -1875,7 +1875,7 @@ void app.whenReady().then(async () => {
 
   const videoEditor = new VideoEditorController(settingsStore);
   const screenshotController = new ScreenshotController(launcher, settingsStore, helper, {
-    openInVideoEditor: (filePath: string) => videoEditor.open(filePath),
+    openInVideoEditor: (filePath, opts) => videoEditor.open(filePath, opts),
   });
   screenshot = screenshotController;
   const hostsController = new HostsController(settingsStore);
@@ -2914,6 +2914,7 @@ void app.whenReady().then(async () => {
     }
     if (Date.now() >= suppressLauncherPositionSaveUntil) persistLauncherPosition();
     usage.flush();
+    videoEditor.preserveRecordingOnQuit();
     helper.stop();
     void lanTransfer.dispose();
     globalShortcut.unregisterAll();

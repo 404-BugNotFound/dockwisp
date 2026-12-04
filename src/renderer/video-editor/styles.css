@@ -228,6 +228,82 @@ svg { fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; 
 .seg-button[aria-pressed="true"] { background: var(--accent); color: var(--accent-text); }
 .seg-button:disabled { opacity: 0.4; cursor: default; }
 
+/* --- Danger buttons --- */
+.soft-button.danger { color: var(--err); border-color: color-mix(in srgb, var(--err) 35%, var(--line)); }
+.soft-button.danger:hover { background: color-mix(in srgb, var(--err) 10%, transparent); }
+.soft-button.danger.solid { border-color: transparent; background: var(--err); color: #fff; }
+.soft-button.danger.solid:hover { filter: brightness(1.06); background: var(--err); }
+
+/* --- Recording session bar --- */
+.rec-bar {
+  --rec: #e5484d;
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-height: 46px;
+  padding: 7px 14px 7px 16px;
+  border-bottom: 1px solid var(--line);
+  background:
+    linear-gradient(90deg, color-mix(in srgb, var(--rec) 13%, transparent), color-mix(in srgb, var(--rec) 3%, transparent) 55%, transparent),
+    var(--panel);
+  animation: rec-in 260ms ease both;
+}
+html[data-theme="dark"] .rec-bar { --rec: #ff6369; }
+.rec-bar.saved {
+  background:
+    linear-gradient(90deg, color-mix(in srgb, var(--ok) 13%, transparent), color-mix(in srgb, var(--ok) 3%, transparent) 55%, transparent),
+    var(--panel);
+}
+.rec-badge {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 4px 11px 4px 9px;
+  border-radius: 999px;
+  background: var(--rec);
+  color: #fff;
+  font-size: 12px;
+  font-weight: 680;
+  letter-spacing: 0.02em;
+  white-space: nowrap;
+}
+.rec-bar.saved .rec-badge { background: var(--ok); color: #fff; }
+html[data-theme="dark"] .rec-bar.saved .rec-badge { color: #0f1a12; }
+.rec-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: currentColor;
+  box-shadow: 0 0 0 0 rgba(255, 255, 255, 0.7);
+  animation: rec-pulse 1.8s ease-out infinite;
+}
+.rec-bar.saved .rec-dot { animation: none; }
+.rec-text {
+  flex: 1 1 auto;
+  min-width: 0;
+  color: var(--muted);
+  font-size: 12px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.rec-text b { color: var(--text); font-weight: 650; }
+.rec-actions { flex: 0 0 auto; display: flex; align-items: center; gap: 6px; }
+.rec-confirm-text { color: var(--err); font-size: 12px; font-weight: 640; white-space: nowrap; margin-right: 2px; }
+.rec-confirm { animation: rec-in 160ms ease both; }
+@keyframes rec-pulse {
+  0% { box-shadow: 0 0 0 0 rgba(255, 255, 255, 0.75); }
+  70% { box-shadow: 0 0 0 6px rgba(255, 255, 255, 0); }
+  100% { box-shadow: 0 0 0 0 rgba(255, 255, 255, 0); }
+}
+@keyframes rec-in { from { opacity: 0; transform: translateY(-3px); } to { opacity: 1; transform: none; } }
+
+@media (max-width: 900px) {
+  .rec-text .rec-hint { display: none; }
+}
+
 /* --- ffmpeg banner --- */
 .banner {
   flex: 0 0 auto;
