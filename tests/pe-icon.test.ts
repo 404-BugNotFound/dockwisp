@@ -4,7 +4,9 @@ import {
   type ByteReader,
   type IconImageEntry,
   decodeIconImage,
+  isIcoHeader,
   pickIconImage,
+  readIcoEntries,
   readPeIconGroup,
 } from "../src/core/pe-icon";
 
@@ -243,4 +245,47 @@ test("decodeIconImage rejects malformed data", () => {
   const bad = dib32(4, [0, 0, 0, 255]);
   bad.writeUInt16LE(7, 14);
   assert.equal(decodeIconImage(bad), null);
+});
+
+/** A standalone .ico file holding the given images, laid out after the directory. */
+function buildIco(images: Array<{ width: number; bitCount: number; data: Buffer }>): Buffer {
+  const header = Buffer.alloc(6 + images.length * 16);
+  header.writeUInt16LE(1, 2);
+  header.writeUInt16LE(images.length, 4);
+  let offset = header.length;
+  images.forEach((image, index) => {
+    const base = 6 + index * 16;
+    header.writeUInt8(image.width >= 256 ? 0 : image.width, base);
+    header.writeUInt8(image.width >= 256 ? 0 : image.width, base + 1);
+    header.writeUInt16LE(1, base + 4);
+    header.writeUInt16LE(image.bitCount, base + 6);
+    header.writeUInt32LE(image.data.length, base + 8);
+    header.writeUInt32LE(offset, base + 12);
+    offset += image.data.length;
+  });
+  return Buffer.concat([header, ...images.map((image) => image.data)]);
+}
+
+test("readIcoEntries reads every image of a standalone icon file", () => {
+  const small = dib32(16, [1, 2, 3, 255]);
+  const big = fakePng(256);
+  const entries = readIcoEntries(
+    buildIco([
+      { width: 16, bitCount: 32, data: small },
+      { width: 256, bitCount: 32, data: big },
+    ]),
+  );
+  assert.equal(entries.length, 2);
+  assert.equal(entries[0].width, 16);
+  assert.ok(entries[0].data.equals(small));
+  assert.equal(entries[1].width, 256);
+  assert.ok(entries[1].data.equals(big));
+});
+
+test("readIcoEntries rejects non-icon data and skips out-of-range images", () => {
+  assert.equal(isIcoHeader(Buffer.from("MZ\x90\x00\x03\x00", "latin1")), false);
+  assert.deepEqual(readIcoEntries(Buffer.alloc(4)), []);
+  const ico = buildIco([{ width: 16, bitCount: 32, data: dib32(16, [0, 0, 0, 255]) }]);
+  ico.writeUInt32LE(ico.length, 6 + 12);
+  assert.deepEqual(readIcoEntries(ico), []);
 });

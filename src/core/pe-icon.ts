@@ -199,6 +199,37 @@ function isPng(data: Buffer): boolean {
   return data.length >= 8 && data.subarray(0, 8).equals(PNG_SIGNATURE);
 }
 
+/** True when `header` starts with an ICO file directory (reserved 0, type 1). */
+export function isIcoHeader(header: Buffer): boolean {
+  return header.length >= 6 && header.readUInt16LE(0) === 0 && header.readUInt16LE(2) === 1 &&
+    header.readUInt16LE(4) > 0;
+}
+
+/**
+ * Read the image entries of a standalone .ico file. Unlike a PE group
+ * directory, each 16-byte entry stores the image's size and file offset.
+ * Returns `[]` for malformed data.
+ */
+export function readIcoEntries(data: Buffer): IconImageEntry[] {
+  if (!isIcoHeader(data)) return [];
+  const count = Math.min(data.readUInt16LE(4), MAX_DIR_ENTRIES);
+  const result: IconImageEntry[] = [];
+  for (let index = 0; index < count; index += 1) {
+    const base = 6 + index * 16;
+    if (base + 16 > data.length) break;
+    const size = data.readUInt32LE(base + 8);
+    const offset = data.readUInt32LE(base + 12);
+    if (size === 0 || size > MAX_ICON_BYTES || offset + size > data.length) continue;
+    result.push({
+      width: data.readUInt8(base) || 256,
+      height: data.readUInt8(base + 1) || 256,
+      bitCount: data.readUInt16LE(base + 6),
+      data: data.subarray(offset, offset + size),
+    });
+  }
+  return result;
+}
+
 /** Actual pixel size and depth of an entry, read from the payload itself. */
 function entryInfo(entry: IconImageEntry): { size: number; depth: number } {
   if (isPng(entry.data)) {

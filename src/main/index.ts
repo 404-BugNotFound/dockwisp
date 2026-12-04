@@ -45,7 +45,7 @@ import {
   SearchMatch,
 } from "../core/types";
 import { buildApplicationIndex } from "./app-index";
-import { hasPeIcon, loadPeIcon } from "./exe-icon";
+import { hasPeIcon, loadIcoFile, loadPeIcon } from "./exe-icon";
 import { englishTranslateScore, matchBuiltinFeatures } from "../core/builtin-features";
 import { TranslateWindowController } from "./translate-window-controller";
 import {
@@ -415,7 +415,9 @@ const SYSTEM_COMMANDS: SystemCommand[] = [
     title: "注册表编辑器",
     subtitle: "打开注册表编辑器",
     keywords: ["注册表", "注册表编辑器", "regedit"],
-    run: { type: "exe", target: system32("regedit.exe") },
+    // regedit.exe lives in %SystemRoot%, not System32; it requests elevation,
+    // so it goes through ShellExecute (a plain spawn fails with EACCES).
+    run: { type: "path", target: path.join(process.env.SystemRoot ?? "C:\\Windows", "regedit.exe") },
   },
   {
     id: "terminal",
@@ -525,7 +527,8 @@ const SYSTEM_COMMANDS: SystemCommand[] = [
     title: "性能监视器",
     subtitle: "打开 Windows 性能监视器",
     keywords: ["性能监视器", "perfmon"],
-    run: { type: "exe", target: system32("perfmon.exe") },
+    // perfmon.exe requests highestAvailable; CreateProcess cannot elevate.
+    run: { type: "path", target: system32("perfmon.exe") },
   },
   {
     id: "computer-management",
@@ -546,7 +549,8 @@ const SYSTEM_COMMANDS: SystemCommand[] = [
     title: "系统配置",
     subtitle: "启动项与系统诊断配置",
     keywords: ["系统配置", "启动项", "msconfig"],
-    run: { type: "exe", target: system32("msconfig.exe") },
+    // msconfig.exe requires administrator; launch via ShellExecute for UAC.
+    run: { type: "path", target: system32("msconfig.exe") },
   },
   {
     id: "system-properties",
@@ -1089,9 +1093,11 @@ async function appIconUrl(filePath: string): Promise<string | undefined> {
     // target (or the shortcut's explicit icon) so the result shows the app icon.
     let iconSource = filePath;
     let iconIndex = 0;
+    let iconTarget: string | undefined;
     if (path.extname(filePath).toLowerCase() === ".lnk") {
       try {
         const shortcut = shell.readShortcutLink(filePath);
+        if (shortcut.target && existsSync(shortcut.target)) iconTarget = shortcut.target;
         // app.getFileIcon on an .ico/.png returns the blank file-type page
         // (seen with Feishu's icon.ico); load such icon files directly.
         if (
@@ -1121,8 +1127,17 @@ async function appIconUrl(filePath: string): Promise<string | undefined> {
     }
     // The shell returns the generic program icon for many executables (large
     // Electron apps among them); read the embedded icon resource first.
-    const embedded = hasPeIcon(iconSource) ? loadPeIcon(iconSource, iconIndex) : undefined;
-    const image = embedded ?? (await app.getFileIcon(iconSource, { size: "large" }));
+    const embedded = hasPeIcon(iconSource)
+      ? loadPeIcon(iconSource, iconIndex)
+      : loadIcoFile(iconSource);
+    // A shortcut icon file the shell cannot render (an unreadable or non-icon
+    // file) falls back to the shortcut target's embedded icon.
+    const targetIcon =
+      !embedded && iconSource !== filePath && iconTarget && hasPeIcon(iconTarget)
+        ? loadPeIcon(iconTarget)
+        : undefined;
+    const image =
+      embedded ?? targetIcon ?? (await app.getFileIcon(iconSource, { size: "large" }));
     const url = image.toDataURL();
     iconCache.set(filePath, url);
     return url;
