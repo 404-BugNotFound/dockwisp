@@ -1,6 +1,7 @@
 #include <windows.h>
 #include <UIAutomation.h>
 #include <dwmapi.h>
+#include <wtsapi32.h>
 
 #include <atomic>
 #include <chrono>
@@ -168,6 +169,26 @@ void focus_window(HWND window) {  if (!window || !IsWindow(window)) return;
   if (foreground_thread && foreground_thread != current_thread) {
     AttachThreadInput(current_thread, foreground_thread, FALSE);
   }
+}
+
+// Live check of whether this session is currently displayed over Remote
+// Desktop. Unlike the SESSIONNAME environment variable, which a process
+// inherits at start, this follows a session that is reconnected between the
+// console and RDP while Dockwisp keeps running.
+bool is_remote_session() {
+  if (GetSystemMetrics(SM_REMOTESESSION)) return true;
+  // SM_REMOTESESSION can read 0 for RDP sessions with a remote GPU; the client
+  // protocol (2 = RDP) still identifies them.
+  USHORT* protocol = nullptr;
+  DWORD bytes = 0;
+  bool remote = false;
+  if (WTSQuerySessionInformationW(WTS_CURRENT_SERVER_HANDLE, WTS_CURRENT_SESSION, WTSClientProtocolType,
+                                  reinterpret_cast<LPWSTR*>(&protocol), &bytes) &&
+      protocol) {
+    remote = bytes >= sizeof(USHORT) && *protocol == 2;
+    WTSFreeMemory(protocol);
+  }
+  return remote;
 }
 
 void disable_window_transitions(HWND window) {
@@ -622,6 +643,8 @@ void command_loop() {
           respond(id, false, "\"error\":\"" + json_escape(error) + "\"");
         }
       }
+    } else if (command == "remote") {
+      respond(id, true, std::string("\"remote\":") + (is_remote_session() ? "true" : "false"));
     } else if (command == "ping") {
       respond(id, true);
     } else if (command == "quit") {
@@ -636,6 +659,33 @@ void command_loop() {
   if (running.exchange(false)) {
     PostThreadMessageW(message_thread_id, WM_QUIT, 0, 0);
   }
+}
+// A hidden message-only window receives session notifications. Reconnecting
+// the session from the console to RDP (or back) does not restart Dockwisp, so
+// tell the main process to re-check whether the session is remote.
+LRESULT CALLBACK session_window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lparam) {
+  if (message == WM_WTSSESSION_CHANGE) {
+    if (wparam == WTS_CONSOLE_CONNECT || wparam == WTS_REMOTE_CONNECT || wparam == WTS_SESSION_UNLOCK) {
+      emit("{\"type\":\"session-change\"}");
+    }
+    return 0;
+  }
+  return DefWindowProcW(window, message, wparam, lparam);
+}
+
+HWND create_session_window() {
+  WNDCLASSW window_class{};
+  window_class.lpfnWndProc = session_window_proc;
+  window_class.hInstance = GetModuleHandleW(nullptr);
+  window_class.lpszClassName = L"DockwispSessionWatcher";
+  RegisterClassW(&window_class);
+  HWND window = CreateWindowExW(0, window_class.lpszClassName, L"", 0, 0, 0, 0, 0, HWND_MESSAGE,
+                                nullptr, window_class.hInstance, nullptr);
+  if (window && !WTSRegisterSessionNotification(window, NOTIFY_FOR_THIS_SESSION)) {
+    DestroyWindow(window);
+    window = nullptr;
+  }
+  return window;
 }
 }  // namespace
 
@@ -654,6 +704,7 @@ int main() {
   }
 
   emit("{\"type\":\"ready\"}");
+  const HWND session_window = create_session_window();
   std::thread reader(command_loop);
   MSG message{};
   while (running && GetMessageW(&message, nullptr, 0, 0) > 0) {
@@ -662,6 +713,10 @@ int main() {
   }
 
   running = false;
+  if (session_window) {
+    WTSUnRegisterSessionNotification(session_window);
+    DestroyWindow(session_window);
+  }
   UnhookWindowsHookEx(mouse_hook);
   UnhookWindowsHookEx(keyboard_hook);
   if (reader.joinable()) reader.join();

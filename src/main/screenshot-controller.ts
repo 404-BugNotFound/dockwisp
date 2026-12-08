@@ -186,7 +186,7 @@ export class ScreenshotController {
   });
 
   constructor(
-    private readonly launcher: BrowserWindow,
+    private readonly getLauncher: () => BrowserWindow | null,
     private readonly settings: SettingsStore,
     private readonly helper?: MouseHelper,
     private readonly recordOptions?: { openInVideoEditor?: OpenInVideoEditor },
@@ -365,13 +365,14 @@ export class ScreenshotController {
       this.resetOverlay();
     }
 
+    const launcher = this.getLauncher();
     const launcherVisible =
       hideLauncher &&
-      !!this.launcher &&
-      !this.launcher.isDestroyed() &&
-      this.launcher.isVisible();
+      !!launcher &&
+      !launcher.isDestroyed() &&
+      launcher.isVisible();
     if (launcherVisible) {
-      this.launcher.hide();
+      launcher.hide();
       // Only wait when the launcher was actually on screen and must be dropped
       // from the capture; the hidden-launcher hotkey path skips this entirely.
       await wait(HIDE_DELAY_MS);

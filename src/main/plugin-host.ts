@@ -46,7 +46,7 @@ export class PluginHost {
 
   constructor(
     private readonly registry: PluginRegistry,
-    private readonly launcher: BrowserWindow,
+    private readonly getLauncher: () => BrowserWindow | null,
     private readonly helper: MouseHelper,
   ) {
     this.registerIpc();
@@ -154,10 +154,10 @@ export class PluginHost {
     const store = this.store(pluginId);
     switch (operation) {
       case "hideMainWindow":
-        this.launcher.hide();
+        this.getLauncher()?.hide();
         return true;
       case "showMainWindow":
-        this.launcher.show();
+        this.getLauncher()?.show();
         return true;
       case "outPlugin":
         this.windows.get(pluginId)?.hide();
@@ -283,7 +283,7 @@ export class PluginHost {
       case "dbPromiseAllDocs":
         return this.store(pluginId).allDocs((args[0] ?? {}) as { include_docs?: boolean });
       case "hideMainWindowPasteText":
-        this.launcher.hide();
+        this.getLauncher()?.hide();
         clipboard.writeText(String(args[0] ?? ""));
         await this.helper.paste();
         return true;

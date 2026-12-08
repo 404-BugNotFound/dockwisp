@@ -12,10 +12,10 @@ export interface LauncherPosition {
 }
 
 /**
- * True when this process runs inside a Remote Desktop session. Windows sets
- * SESSIONNAME to "RDP-Tcp#N" for RDP sessions and "Console" locally. The value
- * is inherited when the process starts, so switching an existing session
- * between local and remote only takes effect after Dockwisp restarts.
+ * True when this process was started inside a Remote Desktop session. Windows
+ * sets SESSIONNAME to "RDP-Tcp#N" for RDP sessions and "Console" locally. The
+ * value is inherited when the process starts and never updates, so it is only
+ * the initial guess; the native helper reports the live state afterwards.
  */
 export function isRemoteSession(env: NodeJS.ProcessEnv = process.env): boolean {
   return /^rdp-/i.test(env.SESSIONNAME ?? "");
@@ -80,6 +80,11 @@ export function createLauncherWindow(
     blurTimer = null;
   });
   return window;
+}
+
+/** Whether the launcher window was created opaque for a Remote Desktop session. */
+export function isOpaqueLauncher(window: BrowserWindow): boolean {
+  return opaqueLaunchers.has(window);
 }
 
 /** Default placement: centered on the cursor's display, near 18% from the top. */

@@ -31,6 +31,7 @@ interface HelperResponse {
   bltMs?: number;
   dibMs?: number;
   sendMs?: number;
+  remote?: boolean;
 }
 
 export interface CaptureResult {
@@ -164,6 +165,12 @@ export class MouseHelper extends EventEmitter {
   async media(action: "mute" | "up" | "down"): Promise<void> {
     const response = await this.request("media", [action]);
     if (!response.ok) throw new Error(response.error ?? "media key simulation failed");
+  }
+
+  /** Whether the session is shown over Remote Desktop right now; null when unknown. */
+  async isRemoteSession(): Promise<boolean | null> {
+    const response = await this.request("remote", [], 1_000);
+    return response.ok && typeof response.remote === "boolean" ? response.remote : null;
   }
 
   async prepareWindow(handle: bigint | number): Promise<boolean> {

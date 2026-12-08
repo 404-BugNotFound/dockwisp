@@ -88,6 +88,7 @@ import { UsageStore } from "./usage-store";
 import {
   createLauncherWindow,
   defaultLauncherPosition,
+  isOpaqueLauncher,
   LAUNCHER_HEIGHT,
   LAUNCHER_WIDTH,
   showLauncher,
@@ -1417,22 +1418,30 @@ void app.whenReady().then(async () => {
       launcherDialogDepth -= 1;
     }
   };
-  launcher = createLauncherWindow(() => launcherDialogDepth > 0, {
-    // Remote sessions get an opaque launcher; match its background to the theme.
-    // Detected once here: switching the session between local and remote
-    // needs a Dockwisp restart.
-    opaqueBackground: (() => {
-      const theme = settingsStore.get().theme;
-      const dark = theme === "system" ? nativeTheme.shouldUseDarkColors : theme === "dark";
-      return dark ? "#1b1c23" : "#f6f7fa";
-    })(),
-  });
-  launcher.on("close", (event) => {
-    if (!quitting) {
-      event.preventDefault();
-      launcher?.hide();
-    }
-  });
+  const launcherBackground = (): string => {
+    const theme = settingsStore.get().theme;
+    const dark = theme === "system" ? nativeTheme.shouldUseDarkColors : theme === "dark";
+    return dark ? "#1b1c23" : "#f6f7fa";
+  };
+  // Per-window listeners live in attachLauncherListeners so a launcher rebuilt
+  // for a Remote Desktop switch gets the same wiring.
+  let attachLauncherListeners: (window: BrowserWindow) => void = () => undefined;
+  const buildLauncher = (opaque?: boolean): BrowserWindow => {
+    const window = createLauncherWindow(() => launcherDialogDepth > 0, {
+      // Remote sessions get an opaque launcher; match its background to the theme.
+      opaque,
+      opaqueBackground: launcherBackground(),
+    });
+    window.on("close", (event) => {
+      if (!quitting) {
+        event.preventDefault();
+        window.hide();
+      }
+    });
+    attachLauncherListeners(window);
+    return window;
+  };
+  launcher = buildLauncher();
 
   // Persist the launcher position when the user drags it. Debounced so a drag
   // emits one write, and filtered so the off-screen reveal position (-20000)
@@ -1469,6 +1478,17 @@ void app.whenReady().then(async () => {
   // that only provide the settled event. Debouncing makes both work.
   launcher.on("move", schedulePositionSave);
   launcher.on("moved", schedulePositionSave);
+  const onLauncherHide = (): void => {
+    if (!launcherDragState) return;
+    launcherDragState = null;
+    persistLauncherPosition();
+  };
+  launcher.on("hide", onLauncherHide);
+  attachLauncherListeners = (window) => {
+    window.on("move", schedulePositionSave);
+    window.on("moved", schedulePositionSave);
+    window.on("hide", onLauncherHide);
+  };
 
   // Custom drag from the renderer: the search bar is a normal DOM element, so
   // holding anywhere (except the settings icon) can move the window while the
@@ -1512,11 +1532,6 @@ void app.whenReady().then(async () => {
     launcherDragState = null;
     persistLauncherPosition();
   });
-  launcher.on("hide", () => {
-    if (!launcherDragState) return;
-    launcherDragState = null;
-    persistLauncherPosition();
-  });
 
   const helper = new MouseHelper(
     MouseHelper.resolveExecutable(app.isPackaged, process.resourcesPath),
@@ -1544,6 +1559,31 @@ void app.whenReady().then(async () => {
   };
   prepareLauncherWindow();
   activateLauncher = focusLauncher;
+  // Transparency is fixed when a window is created, and a transparent launcher
+  // may never appear over Remote Desktop. Dockwisp often keeps running while
+  // the session moves between the console and RDP, so follow the live state
+  // from the helper and rebuild the launcher when it no longer matches.
+  let remoteCheck: Promise<void> | null = null;
+  const syncLauncherWithSession = (): Promise<void> => {
+    if (remoteCheck) return remoteCheck;
+    remoteCheck = (async () => {
+      const remote = await helper.isRemoteSession().catch(() => null);
+      const current = launcher;
+      if (remote === null || quitting || !current || current.isDestroyed()) return;
+      if (isOpaqueLauncher(current) === remote) return;
+      diagLog("everything", `session remote=${remote}; rebuilding launcher`);
+      const wasVisible = current.isVisible();
+      launcher = buildLauncher(remote);
+      current.destroy();
+      prepareLauncherWindow();
+      if (wasVisible) summonLauncher();
+    })().finally(() => {
+      remoteCheck = null;
+    });
+    return remoteCheck;
+  };
+  if (helperReady) await syncLauncherWithSession();
+  helper.on("session-change", () => void syncLauncherWithSession());
   // Fallback for when the launcher never received focus (so no blur fires):
   // hide it on any left/right click outside its bounds.
   helper.on("click", (rawPoint: { x: number; y: number }) => {
@@ -1576,7 +1616,7 @@ void app.whenReady().then(async () => {
     }
   });
   const translation = new TranslationController(helper, settingsStore);
-  const pluginHost = new PluginHost(registry, launcher, helper);
+  const pluginHost = new PluginHost(registry, () => launcher, helper);
   const lastMatches = new Map<string, SearchMatch>();
   const currency = new CurrencyRates(app.getPath("userData"));
   const usage = new UsageStore(path.join(app.getPath("userData"), "usage.json"));
@@ -1874,7 +1914,7 @@ void app.whenReady().then(async () => {
   };
 
   const videoEditor = new VideoEditorController(settingsStore);
-  const screenshotController = new ScreenshotController(launcher, settingsStore, helper, {
+  const screenshotController = new ScreenshotController(() => launcher, settingsStore, helper, {
     openInVideoEditor: (filePath, opts) => videoEditor.open(filePath, opts),
   });
   screenshot = screenshotController;
