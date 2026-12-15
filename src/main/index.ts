@@ -46,6 +46,7 @@ import {
   SearchMatch,
 } from "../core/types";
 import { buildApplicationIndex } from "./app-index";
+import { watchAppIndexRoots } from "./app-index-watcher";
 import { hasPeIcon, loadIcoFile, loadPeIcon } from "./exe-icon";
 import { englishTranslateScore, matchBuiltinFeatures } from "../core/builtin-features";
 import { TranslateWindowController } from "./translate-window-controller";
@@ -1728,6 +1729,41 @@ void app.whenReady().then(async () => {
       })
       .catch(() => {});
   }
+
+  // New installs drop shortcuts into the Start Menu / desktop: rescan those
+  // right away, then re-enumerate Start Apps (localized names, UWP entries).
+  // Only one Start Apps enumeration runs at a time; a change during a run
+  // queues exactly one follow-up.
+  let startAppsRefreshing = false;
+  let startAppsRefreshQueued = false;
+  const refreshStartAppsInBackground = (): void => {
+    if (startAppsRefreshing) {
+      startAppsRefreshQueued = true;
+      return;
+    }
+    startAppsRefreshing = true;
+    void refreshStartApps(startAppsCache)
+      .then((fresh) => {
+        if (fresh.length > 0) startApps = fresh;
+        refreshApplications();
+      })
+      .catch(() => {})
+      .finally(() => {
+        startAppsRefreshing = false;
+        if (startAppsRefreshQueued) {
+          startAppsRefreshQueued = false;
+          refreshStartAppsInBackground();
+        }
+      });
+  };
+  const stopAppIndexWatch =
+    !smokeTest && !ocrSmokeTestPath && process.platform === "win32"
+      ? watchAppIndexRoots(() => {
+          refreshApplications();
+          refreshStartAppsInBackground();
+        })
+      : () => undefined;
+  app.on("will-quit", () => stopAppIndexWatch());
 
   /**
    * A stale result (for example an app uninstalled while Dockwisp was running)
