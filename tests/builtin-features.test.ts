@@ -64,6 +64,13 @@ test("窗口 / window hit 切换窗口", () => {
   assert.ok(ids("window").includes("builtin:window-search"), "window");
 });
 
+test("置顶 / topmost hit 窗口置顶", () => {
+  assert.ok(ids("置顶").includes("builtin:topmost"), "置顶");
+  assert.ok(ids("窗口置顶").includes("builtin:topmost"), "窗口置顶");
+  assert.ok(ids("topmost").includes("builtin:topmost"), "topmost");
+  assert.ok(ids("always on top").includes("builtin:topmost"), "always on top");
+});
+
 test("unrelated words do not match", () => {
   assert.deepEqual(matchBuiltinFeatures(""), []);
   assert.deepEqual(matchBuiltinFeatures("   "), []);

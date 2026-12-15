@@ -36,7 +36,14 @@ contextBridge.exposeInMainWorld("dockwisp", {
     ipcRenderer.invoke("launcher:pin-match", id, pinned),
   itemAction: (
     id: string,
-    action: "open" | "reveal" | "copy-path" | "copy-name" | "run-as-admin" | "preview",
+    action:
+      | "open"
+      | "reveal"
+      | "copy-path"
+      | "copy-name"
+      | "run-as-admin"
+      | "preview"
+      | "toggle-topmost",
   ) => ipcRenderer.invoke("launcher:item-action", id, action),
   pathsForFiles: (files: File[]) => files.map((file) => webUtils.getPathForFile(file)),
   clipboardFiles: () => ipcRenderer.invoke("launcher:clipboard-files"),

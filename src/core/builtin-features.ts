@@ -72,6 +72,11 @@ export const BUILTIN_FEATURES: BuiltinFeature[] = [
     keywords: ["切换窗口", "窗口", "window", "switch window"],
   },
   {
+    id: "builtin:topmost",
+    title: "窗口置顶",
+    keywords: ["窗口置顶", "置顶", "始终置顶", "总在最前", "topmost", "always on top", "pin window"],
+  },
+  {
     id: "builtin:translate-window",
     title: "翻译",
     keywords: ["翻译", "文本翻译", "translate", "translation"],

@@ -162,6 +162,8 @@ export interface BuiltinMatch {
     | "system"
     | "focus-window"
     | "window-search"
+    | "toggle-topmost"
+    | "topmost-search"
     | "screenshot"
     | "record"
     | "plugins"
@@ -178,6 +180,8 @@ export interface BuiltinMatch {
   payload?: string;
   pinned?: boolean;
   iconUrl?: string;
+  /** Window rows: whether the window is currently always-on-top. */
+  topmost?: boolean;
 }
 
 export type SearchMatch = CommandMatch | AppMatch | BuiltinMatch | FileMatch;

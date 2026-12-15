@@ -15,6 +15,8 @@ export type RecordQuality = "standard" | "high" | "ultra";
 export interface AppSettings {
   hotkey: string;
   screenshotHotkey: string;
+  /** Toggles always-on-top for the current foreground window. */
+  topmostHotkey: string;
   launchAtLogin: boolean;
   longPressMs: number;
   translationEnabled: boolean;
@@ -38,6 +40,7 @@ export interface AppSettings {
 export const DEFAULT_SETTINGS: AppSettings = {
   hotkey: "Alt+Space",
   screenshotHotkey: "Alt+Shift+S",
+  topmostHotkey: "Ctrl+Alt+T",
   launchAtLogin: false,
   longPressMs: 550,
   translationEnabled: true,
@@ -125,6 +128,10 @@ function normalizeSettings(value: Partial<AppSettings>): AppSettings {
       typeof value.screenshotHotkey === "string" && value.screenshotHotkey.trim()
         ? value.screenshotHotkey.trim()
         : DEFAULT_SETTINGS.screenshotHotkey,
+    topmostHotkey:
+      typeof value.topmostHotkey === "string" && value.topmostHotkey.trim()
+        ? value.topmostHotkey.trim()
+        : DEFAULT_SETTINGS.topmostHotkey,
     launchAtLogin: value.launchAtLogin === true,
     longPressMs:
       typeof value.longPressMs === "number"

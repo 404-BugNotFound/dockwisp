@@ -8,6 +8,7 @@ import {
   Menu,
   nativeImage,
   nativeTheme,
+  Notification,
   screen,
   shell,
   Tray,
@@ -169,6 +170,7 @@ let tray: Tray | null = null;
 let quitting = false;
 let registeredHotkey = "";
 let registeredScreenshotHotkey = "";
+let registeredTopmostHotkey = "";
 let screenshot: ScreenshotController | null = null;
 // Assigned once the settings store exists; lets module-level helpers read the
 // live persisted launcher position without threading the store everywhere.
@@ -1046,6 +1048,12 @@ const BUILTIN_FEATURE_META: Record<string, BuiltinFeatureMeta> = {
     subtitle: "输入“窗口 关键词”筛选窗口",
     payload: "",
   },
+  "builtin:topmost": {
+    action: "topmost-search",
+    title: "窗口置顶",
+    subtitle: "输入“置顶 关键词”选择要置顶的窗口",
+    payload: "",
+  },
   "builtin:translate-window": {
     action: "translate-window",
     title: "翻译",
@@ -1340,6 +1348,49 @@ async function applyHotkeys(
   registeredScreenshotHotkey = screenshot
     ? screenshot.registerHotkey(settings.screenshotHotkey)
     : "";
+  registeredTopmostHotkey = "";
+  const topmostHotkey = settings.topmostHotkey;
+  if (topmostHotkey && helperReady) {
+    try {
+      const ok = globalShortcut.register(topmostHotkey, () => {
+        void toggleForegroundTopmost(helper);
+      });
+      if (ok) registeredTopmostHotkey = topmostHotkey;
+    } catch {
+      // Invalid accelerator string: leave the hotkey unregistered.
+    }
+  }
+}
+
+interface TopmostResult {
+  ok: boolean;
+  topmost: boolean;
+  hwnd: string;
+  title: string;
+  error?: string;
+}
+
+/** User-facing text for a setTopmost result (toast / notification). */
+function topmostMessage(result: TopmostResult): string {
+  if (result.ok) {
+    return result.topmost ? `已置顶：${result.title}` : `已取消置顶：${result.title}`;
+  }
+  if (result.error === "access-denied") return "无法置顶以管理员身份运行的窗口";
+  if (result.error === "not-responding") return "目标窗口未响应，无法置顶";
+  return "置顶失败";
+}
+
+/** Toggle always-on-top for the window under the user (global hotkey). */
+async function toggleForegroundTopmost(helper: MouseHelper): Promise<void> {
+  let message: string;
+  try {
+    message = topmostMessage(await helper.setTopmost("foreground", "toggle"));
+  } catch {
+    message = "置顶失败";
+  }
+  if (Notification.isSupported()) {
+    new Notification({ title: "Dockwisp", body: message, silent: true }).show();
+  }
 }
 
 async function createTray(): Promise<void> {
@@ -1766,7 +1817,10 @@ void app.whenReady().then(async () => {
       path: item.path,
     }));
 
-  const searchWindows = async (query: string): Promise<BuiltinMatch[]> => {
+  const searchWindows = async (
+    query: string,
+    mode: "switch" | "topmost" = "switch",
+  ): Promise<BuiltinMatch[]> => {
     const windows = (await helper.listWindows()).filter((item) => item.pid !== process.pid);
     const lower = query.toLowerCase();
     const ranked = windows
@@ -1788,12 +1842,19 @@ void app.whenReady().then(async () => {
         return { item, base, score: baseScore < 0 ? baseScore : baseScore + processScore };
       })
       .filter(({ score }) => score >= 0)
-      .sort((left, right) => right.score - left.score)
+      .sort((left, right) => {
+        // In topmost mode, windows that are already pinned come first.
+        if (mode === "topmost") {
+          const pinned = Number(right.item.topmost === true) - Number(left.item.topmost === true);
+          if (pinned !== 0) return pinned;
+        }
+        return right.score - left.score;
+      })
       .slice(0, 20);
     if (ranked.length === 0) {
       return [
         {
-          id: "status:window-empty",
+          id: mode === "topmost" ? "status:topmost-empty" : "status:window-empty",
           kind: "builtin",
           action: "info",
           title: "没有找到窗口",
@@ -1802,15 +1863,49 @@ void app.whenReady().then(async () => {
         },
       ];
     }
-    return ranked.map(({ item, base }, index) => ({
-      id: `window:${item.hwnd}`,
-      kind: "builtin" as const,
-      action: "focus-window" as const,
-      title: item.title,
-      subtitle: `${base} · 切换窗口`,
-      score: 1_500 - index,
-      payload: item.hwnd,
-    }));
+    return ranked.map(({ item, base }, index) => {
+      const topmost = item.topmost === true;
+      if (mode === "topmost") {
+        return {
+          id: `topmost:${item.hwnd}`,
+          kind: "builtin" as const,
+          action: "toggle-topmost" as const,
+          title: item.title,
+          subtitle: topmost ? `${base} · 已置顶，回车取消` : `${base} · 回车置顶`,
+          score: 1_500 - index,
+          payload: item.hwnd,
+          topmost,
+        };
+      }
+      return {
+        id: `window:${item.hwnd}`,
+        kind: "builtin" as const,
+        action: "focus-window" as const,
+        title: item.title,
+        subtitle: `${base} · 切换窗口`,
+        score: 1_500 - index,
+        payload: item.hwnd,
+        topmost,
+      };
+    });
+  };
+
+  /** Toggle always-on-top for a listed window row; shared by execute and item-action. */
+  const toggleWindowTopmost = async (
+    hwnd: string | undefined,
+  ): Promise<{ ok: boolean; message: string; topmost?: boolean }> => {
+    let target: bigint;
+    try {
+      target = BigInt(hwnd ?? "");
+    } catch {
+      return { ok: false, message: "置顶失败" };
+    }
+    try {
+      const result = await helper.setTopmost(target, "toggle");
+      return { ok: result.ok, message: topmostMessage(result), topmost: result.topmost };
+    } catch {
+      return { ok: false, message: "置顶失败" };
+    }
   };
 
   const spawnDetached = (command: string, args: string[], showWindow = false): void => {
@@ -2130,6 +2225,13 @@ void app.whenReady().then(async () => {
         rememberMatches(matches);
         return serializeMatches(matches);
       }
+      // Topmost mode: "置顶 " / "top " picks a window to pin always-on-top.
+      const topmostMode = input.data.match(/^(?:置顶|top)\s+(.*)$/i);
+      if (topmostMode) {
+        const matches = await searchWindows(topmostMode[1].trim(), "topmost");
+        rememberMatches(matches);
+        return serializeMatches(matches);
+      }
       // Empty query: show only the pinned home page.
       if (!input.data.trim()) {
         return homeMatches();
@@ -2320,6 +2422,9 @@ void app.whenReady().then(async () => {
       if (match.action === "window-search") {
         return { action: "window-search", query: "" };
       }
+      if (match.action === "topmost-search") {
+        return { action: "topmost-search", query: "" };
+      }
       if (match.action === "screenshot") {
         launcher?.hide();
         void screenshotController.open(true);
@@ -2426,6 +2531,10 @@ void app.whenReady().then(async () => {
         }
         return true;
       }
+      if (match.action === "toggle-topmost") {
+        // The launcher stays open; the renderer shows the message and re-searches.
+        return toggleWindowTopmost(match.payload);
+      }
       if (match.action === "system") {
         await runSystemCommand(match.payload ?? "");
         return true;
@@ -2476,9 +2585,25 @@ void app.whenReady().then(async () => {
     async (
       _event,
       id: string,
-      action: "open" | "reveal" | "copy-path" | "copy-name" | "run-as-admin" | "preview",
+      action:
+        | "open"
+        | "reveal"
+        | "copy-path"
+        | "copy-name"
+        | "run-as-admin"
+        | "preview"
+        | "toggle-topmost",
     ): Promise<{ ok: boolean; message?: string; hide?: boolean; removed?: string }> => {
       const match = lastMatches.get(id);
+      // Window rows (window switch / topmost mode) only support toggling topmost.
+      if (
+        match &&
+        match.kind === "builtin" &&
+        (match.action === "focus-window" || match.action === "toggle-topmost")
+      ) {
+        if (action !== "toggle-topmost") return { ok: false, message: "未知操作" };
+        return toggleWindowTopmost(match.payload);
+      }
       if (!match || (match.kind !== "app" && match.kind !== "file")) {
         return { ok: false, message: "仅支持应用或文件" };
       }
@@ -2755,6 +2880,7 @@ void app.whenReady().then(async () => {
     appVersion: app.getVersion(),
     registeredHotkey,
     registeredScreenshotHotkey,
+    registeredTopmostHotkey,
     pluginErrors: registry.getErrors(),
     inputHelperReady: helperReady,
     translationDiagnostics: translation.getDiagnostics(),
@@ -2764,13 +2890,14 @@ void app.whenReady().then(async () => {
     const next = settingsStore.update(patch ?? {});
     if (
       previous.hotkey !== next.hotkey ||
-      previous.screenshotHotkey !== next.screenshotHotkey
+      previous.screenshotHotkey !== next.screenshotHotkey ||
+      previous.topmostHotkey !== next.topmostHotkey
     ) {
       await applyHotkeys(next, helper, helperReady);
     }
     if (previous.launchAtLogin !== next.launchAtLogin) applyLoginSetting(next);
     if (previous.theme !== next.theme) videoEditor.sendTheme();
-    return { ...next, registeredHotkey, registeredScreenshotHotkey };
+    return { ...next, registeredHotkey, registeredScreenshotHotkey, registeredTopmostHotkey };
   });
   ipcMain.handle("settings:pick-ffmpeg-path", async () => {
     const result = await withLauncherDialog(() => dialog.showOpenDialog(launcher!, {

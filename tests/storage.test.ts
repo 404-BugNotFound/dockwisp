@@ -111,6 +111,18 @@ test("defaults and normalizes screenshot hotkey", () => {
   assert.equal(new SettingsStore(root).get().screenshotHotkey, "Alt+Shift+S");
 });
 
+test("defaults and normalizes topmost hotkey", () => {
+  const root = mkdtempSync(path.join(os.tmpdir(), "dockwisp-top-"));
+  const settings = new SettingsStore(root);
+  assert.equal(settings.get().topmostHotkey, "Ctrl+Alt+T");
+  settings.update({ topmostHotkey: "  Ctrl+Shift+P  " });
+  assert.equal(new SettingsStore(root).get().topmostHotkey, "Ctrl+Shift+P");
+  settings.update({ topmostHotkey: "   " });
+  assert.equal(new SettingsStore(root).get().topmostHotkey, "Ctrl+Alt+T");
+  settings.update({ topmostHotkey: 123 as never });
+  assert.equal(new SettingsStore(root).get().topmostHotkey, "Ctrl+Alt+T");
+});
+
 test("persists valid launcher position and rejects invalid", () => {
   const root = mkdtempSync(path.join(os.tmpdir(), "dockwisp-pos-"));
   const settings = new SettingsStore(root);

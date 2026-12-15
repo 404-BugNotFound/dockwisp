@@ -32,6 +32,9 @@ interface HelperResponse {
   dibMs?: number;
   sendMs?: number;
   remote?: boolean;
+  topmost?: boolean;
+  hwnd?: string;
+  title?: string;
 }
 
 export interface CaptureResult {
@@ -64,6 +67,7 @@ export interface WindowInfo {
   title: string;
   pid: number;
   process: string;
+  topmost?: boolean;
 }
 
 /** Physical-pixel rectangle in virtual-screen coordinates. */
@@ -176,6 +180,29 @@ export class MouseHelper extends EventEmitter {
   async prepareWindow(handle: bigint | number): Promise<boolean> {
     const response = await this.request("prepare", [String(handle)], 1_000);
     return response.ok;
+  }
+
+  /**
+   * Pin or unpin a top-level window (always on top). Windows pinned this way
+   * get a border overlay and are restored when the helper quits. Resolves with
+   * ok:false (and an error code) instead of throwing when the helper refuses.
+   */
+  async setTopmost(
+    target: bigint | "foreground",
+    mode: "on" | "off" | "toggle",
+  ): Promise<{ ok: boolean; topmost: boolean; hwnd: string; title: string; error?: string }> {
+    const response = await this.request(
+      "topmost",
+      [target === "foreground" ? "fg" : String(target), mode],
+      1_500,
+    );
+    return {
+      ok: response.ok,
+      topmost: response.topmost ?? false,
+      hwnd: response.hwnd ?? "",
+      title: response.title ?? "",
+      ...(response.error ? { error: response.error } : {}),
+    };
   }
 
   /**

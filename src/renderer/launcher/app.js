@@ -706,6 +706,19 @@ function activate(index) {
     query.focus();
     return;
   }
+  // Builtin topmost-search switch
+  if (match.kind === "builtin" && match.action === "topmost-search") {
+    query.value = "置顶 " + (match.payload ?? "");
+    closeContextMenu();
+    runSearch();
+    query.focus();
+    return;
+  }
+  // Toggle always-on-top for a window row; the launcher stays open.
+  if (match.kind === "builtin" && match.action === "toggle-topmost") {
+    void runToggleTopmost(match);
+    return;
+  }
   // Convert-to: run in-process, showing a spinner on this row, then a toast
   // with open / reveal actions. The launcher stays open during conversion.
   if (match.kind === "builtin" && match.action === "convert-to") {
@@ -752,6 +765,21 @@ async function runConvertTo(match) {
     showToast(error.message || String(error));
   } finally {
     convertingIds.delete(match.id);
+  }
+}
+
+// Show the main process's topmost message and refresh the list so the row's
+// subtitle, state and ordering reflect the new state.
+function handleTopmostResult(result) {
+  showToast((result && result.message) || (result && result.ok ? "已完成" : "置顶失败"));
+  if (result && result.ok && query.value) runSearch(undefined, true);
+}
+
+async function runToggleTopmost(match) {
+  try {
+    handleTopmostResult(await api.execute(match.id));
+  } catch (error) {
+    showToast(error.message || String(error));
   }
 }
 
@@ -810,8 +838,24 @@ function canRunAsAdmin(match) {
   return lower.endsWith(".exe") || lower.endsWith(".lnk") || lower.endsWith(".appref-ms");
 }
 
+function isWindowRow(match) {
+  return (
+    !!match &&
+    match.kind === "builtin" &&
+    (match.action === "focus-window" || match.action === "toggle-topmost")
+  );
+}
+
 function buildContextItems(match) {
   const items = [];
+  // Window rows: a transient hwnd cannot be pinned to the home page.
+  if (isWindowRow(match)) {
+    if (match.action === "focus-window") {
+      items.push({ action: "open", label: "切换到此窗口" });
+    }
+    items.push({ action: "toggle-topmost", label: match.topmost ? "取消置顶" : "置顶" });
+    return items;
+  }
   if (match.kind === "app" || match.kind === "file") {
     if (match.kind === "file") {
       items.push({ action: "preview", label: "预览" });
@@ -845,6 +889,20 @@ async function handleContextAction(match, action) {
     }
     return;
   }
+  if (isWindowRow(match)) {
+    if (action === "open") {
+      await executeMatch(match);
+      return;
+    }
+    if (action === "toggle-topmost") {
+      try {
+        handleTopmostResult(await api.itemAction(match.id, "toggle-topmost"));
+      } catch (error) {
+        showToast(error.message || String(error));
+      }
+    }
+    return;
+  }
   // File/app actions: open, reveal, copy-path, copy-name, run-as-admin.
   try {
     const result = await api.itemAction(match.id, action);
@@ -862,7 +920,10 @@ async function handleContextAction(match, action) {
 
 function openContextMenu(match, x, y) {
   // builtin / file-status / info rows have no menu.
-  if (!match || (match.kind !== "app" && match.kind !== "plugin" && match.kind !== "file")) {
+  if (
+    !match ||
+    (match.kind !== "app" && match.kind !== "plugin" && match.kind !== "file" && !isWindowRow(match))
+  ) {
     return;
   }
   if (isStatusRow(match)) return;
@@ -1642,6 +1703,7 @@ async function openSettings(page = "settings") {
   applyPanelTransparency(settings.panelTransparency);
   document.querySelector("#hotkey").value = settings.hotkey;
   document.querySelector("#screenshot-hotkey").value = settings.screenshotHotkey || "";
+  document.querySelector("#topmost-hotkey").value = settings.topmostHotkey || "";
   document.querySelector("#long-press").value = settings.longPressMs;
   document.querySelector("#translation-enabled").checked = settings.translationEnabled;
   document.querySelector("#launch-at-login").checked = settings.launchAtLogin;
@@ -1661,6 +1723,11 @@ async function openSettings(page = "settings") {
     ? `截图快捷键已启用 · ${settings.registeredScreenshotHotkey}`
     : "截图快捷键注册失败";
   screenshotHotkeyState.className = `health-badge ${settings.registeredScreenshotHotkey ? "ok" : "warn"}`;
+  const topmostHotkeyState = document.querySelector("#topmost-hotkey-state");
+  topmostHotkeyState.textContent = settings.registeredTopmostHotkey
+    ? `置顶快捷键已启用 · ${settings.registeredTopmostHotkey}`
+    : "置顶快捷键注册失败";
+  topmostHotkeyState.className = `health-badge ${settings.registeredTopmostHotkey ? "ok" : "warn"}`;
   const helperState = document.querySelector("#helper-state");
   helperState.textContent = settings.inputHelperReady ? "原生输入服务正常" : "原生输入服务未就绪";
   helperState.className = `health-badge ${settings.inputHelperReady ? "ok" : "warn"}`;
@@ -1709,6 +1776,11 @@ function updateHotkeyBadges(saved) {
     ? `截图快捷键已启用 · ${saved.registeredScreenshotHotkey}`
     : "截图快捷键注册失败";
   screenshotHotkeyState.className = `health-badge ${saved.registeredScreenshotHotkey ? "ok" : "warn"}`;
+  const topmostHotkeyState = document.querySelector("#topmost-hotkey-state");
+  topmostHotkeyState.textContent = saved.registeredTopmostHotkey
+    ? `置顶快捷键已启用 · ${saved.registeredTopmostHotkey}`
+    : "置顶快捷键注册失败";
+  topmostHotkeyState.className = `health-badge ${saved.registeredTopmostHotkey ? "ok" : "warn"}`;
 }
 
 async function applySettingChange(patch) {
@@ -1719,6 +1791,7 @@ async function applySettingChange(patch) {
     // Show the normalized value (trimmed, clamped) the store actually kept.
     document.querySelector("#hotkey").value = saved.hotkey;
     document.querySelector("#screenshot-hotkey").value = saved.screenshotHotkey || "";
+    document.querySelector("#topmost-hotkey").value = saved.topmostHotkey || "";
     document.querySelector("#long-press").value = saved.longPressMs;
     document.querySelector("#launch-at-login").checked = saved.launchAtLogin;
     document.querySelector("#translation-enabled").checked = saved.translationEnabled;
@@ -1733,6 +1806,7 @@ async function applySettingChange(patch) {
 const settingFields = [
   ["#hotkey", (el) => ({ hotkey: el.value })],
   ["#screenshot-hotkey", (el) => ({ screenshotHotkey: el.value })],
+  ["#topmost-hotkey", (el) => ({ topmostHotkey: el.value })],
   ["#launch-at-login", (el) => ({ launchAtLogin: el.checked })],
   ["#translation-enabled", (el) => ({ translationEnabled: el.checked })],
   ["#long-press", (el) => ({ longPressMs: Number(el.value) })],

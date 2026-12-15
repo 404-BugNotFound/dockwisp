@@ -3,12 +3,14 @@
 #include <dwmapi.h>
 #include <wtsapi32.h>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <cwctype>
 #include <iostream>
 #include <iterator>
+#include <map>
 #include <mutex>
 #include <sstream>
 #include <string>
@@ -241,6 +243,7 @@ struct WindowRecord {
   std::string title;
   DWORD pid;
   std::string process;
+  bool topmost;
 };
 
 BOOL CALLBACK enum_windows_proc(HWND window, LPARAM data) {
@@ -282,7 +285,8 @@ BOOL CALLBACK enum_windows_proc(HWND window, LPARAM data) {
     }
   }
 
-  records->push_back({window, to_utf8(title_buffer.data()), process_id, process_path});
+  records->push_back({window, to_utf8(title_buffer.data()), process_id, process_path,
+                      (ex_style & WS_EX_TOPMOST) != 0});
   return TRUE;
 }
 
@@ -297,7 +301,8 @@ std::string enumerate_windows_json() {
     first = false;
     stream << "{\"hwnd\":\"" << reinterpret_cast<ULONG_PTR>(record.hwnd) << "\",\"title\":\""
            << json_escape(record.title) << "\",\"pid\":" << record.pid << ",\"process\":\""
-           << json_escape(record.process) << "\"}";
+           << json_escape(record.process) << "\",\"topmost\":" << (record.topmost ? "true" : "false")
+           << "}";
   }
   stream << "]";
   return stream.str();
@@ -553,6 +558,358 @@ LRESULT CALLBACK keyboard_proc(int code, WPARAM event, LPARAM data) {
   return CallNextHookEx(keyboard_hook, code, event, data);
 }
 
+// ---------------------------------------------------------------------------
+// Window pinning ("always on top") with a click-through border overlay.
+// Everything below runs on the main (message) thread: the reader thread
+// marshals `topmost` commands through SendMessageW to `pin_controller`, and the
+// out-of-context WinEvent callbacks are delivered to the thread that installed
+// them, which is also the main thread. So `pinned` needs no lock.
+// ---------------------------------------------------------------------------
+#ifndef WDA_EXCLUDEFROMCAPTURE
+#define WDA_EXCLUDEFROMCAPTURE 0x00000011
+#endif
+
+constexpr UINT kTopmostMessage = WM_APP + 1;
+constexpr wchar_t kPinBorderClass[] = L"DockwispPinBorder";
+constexpr COLORREF kPinBorderColor = RGB(59, 130, 246);
+constexpr int kPinBorderThickness = 3;
+
+HWND pin_controller = nullptr;
+
+struct PinEntry {
+  HWND border = nullptr;
+  bool was_topmost = false;  // Already topmost before we pinned it: do not restore at exit.
+  int width = 0;
+  int height = 0;
+  int thickness = 0;
+};
+
+std::map<HWND, PinEntry> pinned;
+std::vector<HWINEVENTHOOK> pin_hooks;
+
+struct TopmostRequest {
+  HWND target = nullptr;
+  bool foreground = false;
+  int mode = 0;  // 0 off, 1 on, 2 toggle
+  bool ok = false;
+  bool topmost = false;
+  HWND resolved = nullptr;
+  std::string title;
+  std::string error;
+};
+
+bool window_is_topmost(HWND window) {
+  return (GetWindowLongPtrW(window, GWL_EXSTYLE) & WS_EX_TOPMOST) != 0;
+}
+
+std::string window_title_utf8(HWND window) {
+  const int length = GetWindowTextLengthW(window);
+  if (length <= 0) return {};
+  std::vector<wchar_t> buffer(static_cast<size_t>(length) + 1);
+  GetWindowTextW(window, buffer.data(), static_cast<int>(buffer.size()));
+  return to_utf8(buffer.data());
+}
+
+bool is_unpinnable_window(HWND window) {
+  wchar_t class_name[256]{};
+  if (GetClassNameW(window, class_name, 256) <= 0) return false;
+  const std::wstring name(class_name);
+  return name == L"Progman" || name == L"WorkerW" || name == L"Shell_TrayWnd" ||
+         name == L"Shell_SecondaryTrayWnd" || name == kPinBorderClass;
+}
+
+bool window_is_cloaked(HWND window) {
+  BOOL cloaked = FALSE;
+  return SUCCEEDED(DwmGetWindowAttribute(window, DWMWA_CLOAKED, &cloaked, sizeof(cloaked))) &&
+         cloaked;
+}
+
+void destroy_pin_entry(PinEntry& entry) {
+  if (entry.border && IsWindow(entry.border)) DestroyWindow(entry.border);
+  entry.border = nullptr;
+}
+
+void CALLBACK pin_event_proc(HWINEVENTHOOK, DWORD event, HWND window, LONG object, LONG child,
+                             DWORD, DWORD);
+
+void install_pin_hooks() {
+  if (!pin_hooks.empty()) return;
+  const DWORD ranges[][2] = {
+      {EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND},
+      {EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MINIMIZEEND},
+      {EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE},  // DESTROY, SHOW, HIDE
+      {EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_LOCATIONCHANGE},
+      {EVENT_OBJECT_CLOAKED, EVENT_OBJECT_UNCLOAKED},
+  };
+  for (const auto& range : ranges) {
+    const HWINEVENTHOOK hook =
+        SetWinEventHook(range[0], range[1], nullptr, pin_event_proc, 0, 0,
+                        WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
+    if (hook) pin_hooks.push_back(hook);
+  }
+}
+
+void remove_pin_hooks() {
+  for (const HWINEVENTHOOK hook : pin_hooks) UnhookWinEvent(hook);
+  pin_hooks.clear();
+}
+
+// Drop a pin without touching the target's z-order (it was destroyed, or
+// someone else already unpinned it).
+void forget_pin(HWND target) {
+  const auto found = pinned.find(target);
+  if (found == pinned.end()) return;
+  PinEntry entry = found->second;
+  pinned.erase(found);
+  destroy_pin_entry(entry);
+  if (pinned.empty()) remove_pin_hooks();
+}
+
+void hide_pin_border(HWND target) {
+  const auto found = pinned.find(target);
+  if (found == pinned.end() || !found->second.border) return;
+  if (IsWindowVisible(found->second.border)) ShowWindow(found->second.border, SW_HIDE);
+}
+
+// Re-fit the border to its target and keep it directly above the target in
+// z-order. Only the border is moved; the target's z-order is never touched
+// here, so these calls cannot feed back into the target's own events.
+void sync_pin(HWND target) {
+  const auto found = pinned.find(target);
+  if (found == pinned.end()) return;
+  if (!IsWindow(target) || !window_is_topmost(target)) {
+    forget_pin(target);
+    return;
+  }
+  PinEntry& entry = found->second;
+  if (!entry.border) return;
+  if (!IsWindowVisible(target) || IsIconic(target) || window_is_cloaked(target)) {
+    hide_pin_border(target);
+    return;
+  }
+
+  RECT frame{};
+  if (FAILED(DwmGetWindowAttribute(target, DWMWA_EXTENDED_FRAME_BOUNDS, &frame, sizeof(frame)))) {
+    if (!GetWindowRect(target, &frame)) return;
+  }
+  if (frame.right - frame.left <= 0 || frame.bottom - frame.top <= 0) {
+    hide_pin_border(target);
+    return;
+  }
+
+  // GetDpiForWindow(target) reads 96 for DPI-unaware targets; the border
+  // itself is per-monitor aware and reports the DPI of the monitor it sits on.
+  UINT dpi = GetDpiForWindow(target);
+  const UINT border_dpi = GetDpiForWindow(entry.border);
+  if (border_dpi > dpi) dpi = border_dpi;
+  if (dpi == 0) dpi = 96;
+  const int thickness = (std::max)(1, MulDiv(kPinBorderThickness, static_cast<int>(dpi), 96));
+
+  const int x = frame.left - thickness;
+  const int y = frame.top - thickness;
+  const int width = frame.right - frame.left + thickness * 2;
+  const int height = frame.bottom - frame.top + thickness * 2;
+
+  if (width != entry.width || height != entry.height || thickness != entry.thickness) {
+    HRGN outer = CreateRectRgn(0, 0, width, height);
+    HRGN inner = CreateRectRgn(thickness, thickness, width - thickness, height - thickness);
+    if (outer && inner && CombineRgn(outer, outer, inner, RGN_DIFF) != ERROR) {
+      // The system owns the region after a successful SetWindowRgn.
+      if (SetWindowRgn(entry.border, outer, FALSE)) outer = nullptr;
+    }
+    if (outer) DeleteObject(outer);
+    if (inner) DeleteObject(inner);
+    entry.width = width;
+    entry.height = height;
+    entry.thickness = thickness;
+  }
+
+  UINT flags = SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_NOOWNERZORDER;
+  HWND insert_after = HWND_TOPMOST;
+  const HWND above_target = GetWindow(target, GW_HWNDPREV);
+  if (above_target == entry.border) {
+    flags |= SWP_NOZORDER;
+  } else if (above_target) {
+    // SetWindowPos places the border just below `above_target`, i.e. directly
+    // above the target.
+    insert_after = above_target;
+  }
+  SetWindowPos(entry.border, insert_after, x, y, width, height, flags);
+  InvalidateRect(entry.border, nullptr, TRUE);
+}
+
+void sync_all_pins() {
+  std::vector<HWND> targets;
+  targets.reserve(pinned.size());
+  for (const auto& pair : pinned) targets.push_back(pair.first);
+  for (const HWND target : targets) sync_pin(target);
+}
+
+void CALLBACK pin_event_proc(HWINEVENTHOOK, DWORD event, HWND window, LONG object, LONG child,
+                             DWORD, DWORD) {
+  if (event == EVENT_SYSTEM_FOREGROUND) {
+    // Activation reorders the topmost band; re-seat every border.
+    sync_all_pins();
+    return;
+  }
+  if (object != OBJID_WINDOW || child != CHILDID_SELF || !window) return;
+  if (pinned.find(window) == pinned.end()) return;
+  switch (event) {
+    case EVENT_OBJECT_DESTROY:
+      forget_pin(window);
+      break;
+    case EVENT_SYSTEM_MINIMIZESTART:
+    case EVENT_OBJECT_HIDE:
+    case EVENT_OBJECT_CLOAKED:
+      hide_pin_border(window);
+      break;
+    default:
+      sync_pin(window);
+      break;
+  }
+}
+
+LRESULT CALLBACK pin_border_proc(HWND window, UINT message, WPARAM wparam, LPARAM lparam) {
+  switch (message) {
+    case WM_NCHITTEST:
+      return HTTRANSPARENT;
+    case WM_MOUSEACTIVATE:
+      return MA_NOACTIVATE;
+    case WM_ERASEBKGND: {
+      RECT client{};
+      GetClientRect(window, &client);
+      HBRUSH brush = CreateSolidBrush(kPinBorderColor);
+      FillRect(reinterpret_cast<HDC>(wparam), &client, brush);
+      DeleteObject(brush);
+      return 1;
+    }
+    case WM_PAINT: {
+      PAINTSTRUCT paint{};
+      HDC dc = BeginPaint(window, &paint);
+      HBRUSH brush = CreateSolidBrush(kPinBorderColor);
+      FillRect(dc, &paint.rcPaint, brush);
+      DeleteObject(brush);
+      EndPaint(window, &paint);
+      return 0;
+    }
+  }
+  return DefWindowProcW(window, message, wparam, lparam);
+}
+
+HWND create_pin_border() {
+  const HWND border = CreateWindowExW(
+      WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST,
+      kPinBorderClass, L"", WS_POPUP, 0, 0, 0, 0, nullptr, nullptr, GetModuleHandleW(nullptr),
+      nullptr);
+  if (!border) return nullptr;
+  SetLayeredWindowAttributes(border, 0, 255, LWA_ALPHA);
+  // Keep the frame out of screenshots (Windows 10 2004+; ignored elsewhere).
+  SetWindowDisplayAffinity(border, WDA_EXCLUDEFROMCAPTURE);
+  return border;
+}
+
+void add_pin(HWND target, bool was_topmost) {
+  if (pinned.find(target) == pinned.end()) {
+    PinEntry entry;
+    entry.border = create_pin_border();
+    entry.was_topmost = was_topmost;
+    pinned.emplace(target, entry);
+    install_pin_hooks();
+  }
+  sync_pin(target);
+}
+
+void handle_topmost(TopmostRequest& request) {
+  HWND window = request.foreground ? GetForegroundWindow() : request.target;
+  if (window && IsWindow(window)) window = GetAncestor(window, GA_ROOT);
+  if (!window || !IsWindow(window)) {
+    request.error = "invalid-window";
+    return;
+  }
+  request.resolved = window;
+  request.title = window_title_utf8(window);
+  const bool current = window_is_topmost(window);
+  request.topmost = current;
+  if (is_unpinnable_window(window)) {
+    request.error = "invalid-window";
+    return;
+  }
+  // SetWindowPos on another thread's window waits for it; a hung target would
+  // stall this thread and with it the low-level input hooks.
+  if (IsHungAppWindow(window)) {
+    request.error = "not-responding";
+    return;
+  }
+
+  const bool want = request.mode == 2 ? !current : request.mode == 1;
+  SetWindowPos(window, want ? HWND_TOPMOST : HWND_NOTOPMOST, 0, 0, 0, 0,
+               SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+  const bool after = window_is_topmost(window);
+  request.topmost = after;
+  if (after != want) {
+    // UIPI blocks z-order changes on windows of higher integrity (elevated).
+    request.error = "access-denied";
+    return;
+  }
+  if (want) {
+    const auto found = pinned.find(window);
+    add_pin(window, found != pinned.end() ? found->second.was_topmost : current);
+  } else {
+    forget_pin(window);
+  }
+  request.ok = true;
+}
+
+// Restore every window pinned by us so nothing stays topmost after Dockwisp
+// exits. Async so a hung target cannot delay shutdown.
+void unpin_all() {
+  for (auto& pair : pinned) {
+    if (!pair.second.was_topmost && IsWindow(pair.first)) {
+      SetWindowPos(pair.first, HWND_NOTOPMOST, 0, 0, 0, 0,
+                   SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS);
+    }
+    destroy_pin_entry(pair.second);
+  }
+  pinned.clear();
+  remove_pin_hooks();
+}
+
+LRESULT CALLBACK pin_controller_proc(HWND window, UINT message, WPARAM wparam, LPARAM lparam) {
+  if (message == kTopmostMessage) {
+    handle_topmost(*reinterpret_cast<TopmostRequest*>(lparam));
+    return 0;
+  }
+  return DefWindowProcW(window, message, wparam, lparam);
+}
+
+HWND create_pin_controller() {
+  const HINSTANCE instance = GetModuleHandleW(nullptr);
+  WNDCLASSW border_class{};
+  border_class.lpfnWndProc = pin_border_proc;
+  border_class.hInstance = instance;
+  border_class.lpszClassName = kPinBorderClass;
+  RegisterClassW(&border_class);
+
+  WNDCLASSW controller_class{};
+  controller_class.lpfnWndProc = pin_controller_proc;
+  controller_class.hInstance = instance;
+  controller_class.lpszClassName = L"DockwispPinController";
+  RegisterClassW(&controller_class);
+  return CreateWindowExW(0, controller_class.lpszClassName, L"", 0, 0, 0, 0, 0, HWND_MESSAGE,
+                         nullptr, instance, nullptr);
+}
+
+std::string topmost_fields(const TopmostRequest& request) {
+  std::ostringstream fields;
+  fields << "\"topmost\":" << (request.topmost ? "true" : "false");
+  if (request.resolved) {
+    fields << ",\"hwnd\":\"" << reinterpret_cast<ULONG_PTR>(request.resolved) << "\",\"title\":\""
+           << json_escape(request.title) << "\"";
+  }
+  if (!request.error.empty()) fields << ",\"error\":\"" << json_escape(request.error) << "\"";
+  return fields.str();
+}
+
 void command_loop() {
   std::string line;
   while (running && std::getline(std::cin, line)) {
@@ -643,6 +1000,33 @@ void command_loop() {
           respond(id, false, "\"error\":\"" + json_escape(error) + "\"");
         }
       }
+    } else if (command == "topmost") {
+      // topmost <id> <hwnd|fg> <on|off|toggle>
+      std::string mode;
+      input >> mode;
+      TopmostRequest request;
+      bool parsed = true;
+      if (mode == "on") request.mode = 1;
+      else if (mode == "off") request.mode = 0;
+      else if (mode == "toggle") request.mode = 2;
+      else parsed = false;
+      if (value == "fg") {
+        request.foreground = true;
+      } else {
+        try {
+          request.target = reinterpret_cast<HWND>(static_cast<ULONG_PTR>(std::stoull(value)));
+        } catch (...) {
+          request.target = nullptr;
+        }
+      }
+      if (!parsed) {
+        respond(id, false, "\"topmost\":false,\"error\":\"invalid-mode\"");
+      } else if (!pin_controller) {
+        respond(id, false, "\"topmost\":false,\"error\":\"unavailable\"");
+      } else {
+        SendMessageW(pin_controller, kTopmostMessage, 0, reinterpret_cast<LPARAM>(&request));
+        respond(id, request.ok, topmost_fields(request));
+      }
     } else if (command == "remote") {
       respond(id, true, std::string("\"remote\":") + (is_remote_session() ? "true" : "false"));
     } else if (command == "ping") {
@@ -705,6 +1089,7 @@ int main() {
 
   emit("{\"type\":\"ready\"}");
   const HWND session_window = create_session_window();
+  pin_controller = create_pin_controller();
   std::thread reader(command_loop);
   MSG message{};
   while (running && GetMessageW(&message, nullptr, 0, 0) > 0) {
@@ -713,6 +1098,12 @@ int main() {
   }
 
   running = false;
+  unpin_all();
+  if (pin_controller) {
+    // Leave the handle value in place: a late SendMessageW from the reader
+    // then fails on the destroyed window instead of racing a write.
+    DestroyWindow(pin_controller);
+  }
   if (session_window) {
     WTSUnRegisterSessionNotification(session_window);
     DestroyWindow(session_window);
