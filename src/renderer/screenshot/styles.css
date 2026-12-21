@@ -1170,3 +1170,39 @@ body {
   opacity: 1;
   transform: translateX(-50%) translateY(0);
 }
+
+/* 取色模式：十字光标 + 放大镜 */
+#root[data-pick="color"] {
+  cursor: crosshair;
+}
+#root[data-pick="color"] #dim,
+#root[data-pick="color"] #hint,
+#root[data-pick="color"] .mask {
+  display: none !important;
+}
+#loupe {
+  position: absolute;
+  left: 0;
+  top: 0;
+  z-index: 45;
+  padding: 4px;
+  border-radius: 8px;
+  background: rgba(16, 17, 21, 0.92);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45);
+  pointer-events: none;
+}
+#loupe[hidden] {
+  display: none;
+}
+#loupe canvas {
+  display: block;
+  border-radius: 4px;
+}
+.loupe-label {
+  padding: 4px 2px 1px;
+  color: #fff;
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  text-align: center;
+  white-space: nowrap;
+}

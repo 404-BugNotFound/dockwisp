@@ -1,0 +1,24 @@
+.qr-card { width: 300px; flex: 0 0 auto; align-items: center; }
+.qr-box {
+  display: grid;
+  place-items: center;
+  width: 272px;
+  height: 272px;
+  border-radius: 10px;
+  background: #fff;
+  border: 1px solid var(--line);
+}
+.qr-box img { width: 256px; height: 256px; image-rendering: pixelated; }
+.drop-zone {
+  flex: 1 1 auto;
+  min-height: 120px;
+  display: grid;
+  place-items: center;
+  border: 1.5px dashed var(--line);
+  border-radius: 10px;
+  background: var(--panel-2);
+  overflow: hidden;
+}
+.drop-zone.over { border-color: var(--accent); }
+.drop-zone img { max-width: 100%; max-height: 220px; object-fit: contain; }
+.area.result { height: 96px; flex: 0 0 auto; }

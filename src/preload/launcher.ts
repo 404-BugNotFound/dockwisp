@@ -43,8 +43,16 @@ contextBridge.exposeInMainWorld("dockwisp", {
       | "copy-name"
       | "run-as-admin"
       | "preview"
-      | "toggle-topmost",
+      | "toggle-topmost"
+      | "clipboard-copy"
+      | "clipboard-delete"
+      | "clipboard-clear",
   ) => ipcRenderer.invoke("launcher:item-action", id, action),
+  clearClipboardHistory: () => ipcRenderer.invoke("clipboard:clear"),
+  setBinding: (id: string, alias: string, hotkey: string) =>
+    ipcRenderer.invoke("launcher:set-binding", id, alias, hotkey),
+  onSetQuery: (callback: (text: string) => void) =>
+    ipcRenderer.on("launcher:set-query", (_event, text) => callback(String(text ?? ""))),
   pathsForFiles: (files: File[]) => files.map((file) => webUtils.getPathForFile(file)),
   clipboardFiles: () => ipcRenderer.invoke("launcher:clipboard-files"),
   openPath: (filePath: string) => ipcRenderer.invoke("launcher:open-path", filePath),

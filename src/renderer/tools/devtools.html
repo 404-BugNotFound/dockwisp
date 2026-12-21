@@ -1,0 +1,91 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="light">
+  <head>
+    <meta charset="UTF-8" />
+    <meta http-equiv="Content-Security-Policy" content="default-src 'self'; img-src 'self' data:; style-src 'self'; script-src 'self'" />
+    <title>正则 / JSON</title>
+    <link rel="stylesheet" href="tool.css" />
+    <link rel="stylesheet" href="devtools.css" />
+    <script src="common.js" defer></script>
+    <script src="devtools.js" defer></script>
+  </head>
+  <body>
+    <header class="topbar">
+      <span class="brand">开发工具</span>
+      <div class="seg" role="group" aria-label="工具">
+        <button id="tabRegex" class="seg-button" type="button" aria-pressed="true">正则测试</button>
+        <button id="tabJson" class="seg-button" type="button" aria-pressed="false">JSON 格式化</button>
+      </div>
+      <div class="spacer"></div>
+    </header>
+
+    <main id="regexView" class="main">
+      <section class="col grow">
+        <div class="card">
+          <div class="row regex-row">
+            <span class="slash mono">/</span>
+            <input id="pattern" class="field mono grow" spellcheck="false" placeholder="正则表达式，例如 (\d{4})-(\d{2})" />
+            <span class="slash mono">/</span>
+            <input id="flags" class="field mono flags" spellcheck="false" value="g" title="修饰符 g i m s u y d v" />
+          </div>
+          <div class="row">
+            <label class="check"><input id="useReplace" type="checkbox" />替换</label>
+            <input id="replacement" class="field mono grow" spellcheck="false" placeholder="替换为，支持 $1 $<name> $&" disabled />
+          </div>
+          <div id="regexError" class="bad" hidden></div>
+        </div>
+        <div class="card grow">
+          <div class="row"><span class="card-title">测试文本</span><span id="matchCount" class="muted"></span></div>
+          <div class="hl-wrap grow">
+            <div id="highlight" class="hl mono" aria-hidden="true"></div>
+            <textarea id="subject" class="hl-input mono" spellcheck="false" placeholder="在这里粘贴要匹配的文本"></textarea>
+          </div>
+        </div>
+        <div id="replaceCard" class="card" hidden>
+          <div class="row"><span class="card-title">替换结果</span><div class="spacer"></div><button id="copyReplaced" class="soft-button" type="button">复制</button></div>
+          <textarea id="replaced" class="area replaced" readonly spellcheck="false"></textarea>
+        </div>
+      </section>
+      <section class="card side">
+        <div class="card-title">匹配与分组</div>
+        <div id="matchList" class="scroll grow match-list"></div>
+      </section>
+    </main>
+
+    <main id="jsonView" class="main" hidden>
+      <section class="card col grow">
+        <div class="row">
+          <span class="card-title">输入</span>
+          <div class="spacer"></div>
+          <button id="jsonPaste" class="soft-button" type="button">粘贴</button>
+          <button id="jsonClear" class="soft-button" type="button">清空</button>
+        </div>
+        <textarea id="jsonInput" class="area grow" spellcheck="false" placeholder="粘贴 JSON"></textarea>
+      </section>
+      <section class="card col grow">
+        <div class="row">
+          <div class="seg" role="group" aria-label="输出方式">
+            <button id="modeFormat" class="seg-button" type="button" aria-pressed="true">格式化</button>
+            <button id="modeMinify" class="seg-button" type="button" aria-pressed="false">压缩</button>
+          </div>
+          <select id="indent" class="field" title="缩进">
+            <option value="2">2 空格</option>
+            <option value="4">4 空格</option>
+            <option value="tab">Tab</option>
+          </select>
+          <label class="check"><input id="sortKeys" type="checkbox" />键排序</label>
+          <div class="spacer"></div>
+          <button id="jsonCopy" class="soft-button" type="button">复制结果</button>
+          <button id="jsonReplace" class="soft-button" type="button" title="用结果替换输入">回填</button>
+        </div>
+        <div id="jsonError" class="bad" hidden></div>
+        <textarea id="jsonOutput" class="area grow" readonly spellcheck="false"></textarea>
+      </section>
+    </main>
+
+    <footer class="statusbar">
+      <span id="status"></span>
+      <span>正则在独立沙箱中执行，超过 1 秒自动中止 · Esc 关闭</span>
+    </footer>
+  </body>
+</html>

@@ -1,8 +1,20 @@
 import { createHash } from "node:crypto";
+import {
+  baseConversionTool,
+  baseLiteralTool,
+  basePrefixTool,
+  colorTool,
+  dateTool,
+  encodedUrlTool,
+  passwordTool,
+  urlTool,
+  uuidTool,
+} from "./quick-tools";
 
 /**
- * Pure text utilities for the launcher (JSON/Base64/timestamp/hash/regex). Each
- * returns a small descriptor the main process maps onto a BuiltinMatch.
+ * Pure text utilities for the launcher (JSON/Base64/timestamp/hash/regex plus
+ * the quick tools in quick-tools.ts). Each returns a small descriptor the main
+ * process maps onto a BuiltinMatch.
  */
 export interface TextToolResult {
   /** "copy" offers Enter-to-copy; "info" is a non-copyable notice. */
@@ -196,9 +208,48 @@ function regexTool(rest: string): TextToolResult | null {
 }
 
 /**
+ * Explicit prefixes handled by the switch below. Anything else falls through to
+ * the auto-detected formats, so app searches are untouched.
+ */
+const EXPLICIT_PREFIXES = new Set([
+  "json",
+  "b64",
+  "b64d",
+  "base64d",
+  "ts",
+  "md5",
+  "sha1",
+  "sha256",
+  "regex",
+  "url",
+  "urlencode",
+  "urldecode",
+  "uuid",
+  "pwd",
+  "密码",
+  "hex",
+  "hexadecimal",
+  "十六进制",
+  "dec",
+  "decimal",
+  "十进制",
+  "bin",
+  "binary",
+  "二进制",
+  "oct",
+  "octal",
+  "八进制",
+]);
+
+/**
  * Resolve a text tool from the input. Triggers only on explicit prefixes
- * (json/b64/b64d/base64d/ts/md5/sha1/sha256/regex), auto JSON ({/[ ...), and
- * auto bare 10/13-digit timestamps. Returns null otherwise.
+ * (json/b64/b64d/base64d/ts/md5/sha1/sha256/regex/url/urlencode/urldecode/uuid/
+ * pwd/密码/hex/dec/bin/oct and their aliases), on auto JSON ({/[ ...), auto bare
+ * 10/13-digit timestamps, colour literals, 0x/0b/0o literals, percent-encoded
+ * text, "<value> to <base>" and date expressions. Returns null otherwise.
+ *
+ * Explicit prefixes are checked first so a deliberate `md5 今天+1天` hashes the
+ * text instead of being read as a date.
  */
 export function resolveTextTool(
   text: string,
@@ -217,6 +268,11 @@ export function resolveTextTool(
     }
   }
 
+  const split = splitPrefix(trimmed);
+  if (split && EXPLICIT_PREFIXES.has(split.prefix)) {
+    return explicitTool(split.prefix, split.rest, trimmed, now);
+  }
+
   // Auto date-like input -> seconds timestamp. Checked before auto timestamps
   // and before arithmetic so "2026-10-19" is not evaluated as subtraction.
   if (/^\d{4}-\d{1,2}-\d{1,2}(?:[ T]\d{1,2}:\d{2}(?::\d{2})?)?$/.test(trimmed)) {
@@ -230,10 +286,36 @@ export function resolveTextTool(
     if (result) return { ...result, score: 1500 };
   }
 
-  const split = splitPrefix(trimmed);
-  if (!split) return null;
-  const { prefix, rest } = split;
+  // Auto colour literal (#ff8800 / rgb(...) / hsl(...)).
+  const color = colorTool(trimmed, 1500);
+  if (color) return color;
 
+  // Explicit "<value> to <base>" / "<value> <base>" before auto literals.
+  const converted = baseConversionTool(trimmed, 1600);
+  if (converted) return converted;
+
+  // Auto 0x/0b/0o literal: show the value in every base.
+  const literal = baseLiteralTool(trimmed, 1500);
+  if (literal) return literal;
+
+  // Auto percent-encoded text (e.g. "%E4%BD%A0%E5%A5%BD"): decode it.
+  const encoded = encodedUrlTool(trimmed);
+  if (encoded) return encoded;
+
+  // Auto date expressions ("今天+30天", "2026-01-01+90d", "2026-01-01 到 ...").
+  const date = dateTool(trimmed, now, 1500);
+  if (date) return date;
+
+  return null;
+}
+
+/** Handle one of the EXPLICIT_PREFIXES; returns null when the payload is bad. */
+function explicitTool(
+  prefix: string,
+  rest: string,
+  trimmed: string,
+  now: Date,
+): TextToolResult | null {
   switch (prefix) {
     case "json":
       return prettyJson(rest);
@@ -252,6 +334,36 @@ export function resolveTextTool(
       return hashTool("sha256", rest);
     case "regex":
       return regexTool(rest);
+    case "url":
+      // Auto direction: percent escapes in the input mean "decode me".
+      return rest ? urlTool("auto", rest, 1600) : null;
+    case "urlencode":
+      return rest ? urlTool("encode", rest, 1600) : null;
+    case "urldecode":
+      return rest ? urlTool("decode", rest, 1600) : null;
+    case "uuid":
+      return uuidTool(rest, 1600);
+    case "pwd":
+      return passwordTool(rest, 1600);
+    case "密码":
+      // Require a length so a bare "密码" still searches apps (密码管理器 …).
+      return rest ? passwordTool(rest, 1600) : null;
+    case "hex":
+    case "hexadecimal":
+    case "十六进制":
+      return basePrefixTool("hex", rest, 1600);
+    case "dec":
+    case "decimal":
+    case "十进制":
+      return basePrefixTool("dec", rest, 1600);
+    case "bin":
+    case "binary":
+    case "二进制":
+      return basePrefixTool("bin", rest, 1600);
+    case "oct":
+    case "octal":
+    case "八进制":
+      return basePrefixTool("oct", rest, 1600);
     default:
       return null;
   }

@@ -7,6 +7,9 @@
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
 #include <cwctype>
 #include <iostream>
 #include <iterator>
@@ -132,6 +135,292 @@ void respond(const std::string& id, bool ok, const std::string& fields = "") {
   if (!fields.empty()) stream << "," << fields;
   stream << "}";
   emit(stream.str());
+}
+
+// ---- clipboard helpers (history monitor) ----
+// Same layout as DROPFILES in shlobj_core.h; declared here to avoid the shell headers.
+struct DropFilesHeader {
+  DWORD files_offset;
+  POINT point;
+  BOOL non_client;
+  BOOL wide;
+};
+
+bool open_clipboard_with_retry(HWND owner) {
+  for (int attempt = 0; attempt < 10; ++attempt) {
+    if (OpenClipboard(owner)) return true;
+    Sleep(15);
+  }
+  return false;
+}
+
+std::string process_name_of_window(HWND window) {
+  if (!window) return {};
+  DWORD process_id = 0;
+  GetWindowThreadProcessId(window, &process_id);
+  if (!process_id) return {};
+  const HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, process_id);
+  if (!process) return {};
+  std::vector<wchar_t> path_buffer(32768);
+  DWORD path_length = static_cast<DWORD>(path_buffer.size());
+  std::string result;
+  if (QueryFullProcessImageNameW(process, 0, path_buffer.data(), &path_length)) {
+    result = to_utf8(std::wstring(path_buffer.data(), path_length));
+  }
+  CloseHandle(process);
+  return result;
+}
+
+// Reads a 4-byte DWORD clipboard format; -1 when absent, unreadable or too short.
+long long read_dword_format(UINT format) {
+  if (!format || !IsClipboardFormatAvailable(format)) return -1;
+  HANDLE data = GetClipboardData(format);
+  if (!data) return -1;
+  if (GlobalSize(data) < sizeof(DWORD)) return -1;
+  const void* pointer = GlobalLock(data);
+  if (!pointer) return -1;
+  const DWORD value = *static_cast<const DWORD*>(pointer);
+  GlobalUnlock(data);
+  return static_cast<long long>(value);
+}
+
+// clipinfo: privacy flags, CF_HDROP paths and the process holding the clipboard
+// open (remote-control tools such as Sunlogin can keep it open and break paste).
+std::string clipboard_info_json() {
+  std::ostringstream fields;
+  fields << "\"sequence\":" << GetClipboardSequenceNumber();
+  const std::string holder = process_name_of_window(GetOpenClipboardWindow());
+  fields << ",\"holder\":\"" << json_escape(holder) << "\"";
+  const std::string owner = process_name_of_window(GetClipboardOwner());
+  fields << ",\"owner\":\"" << json_escape(owner) << "\"";
+  const UINT exclude = RegisterClipboardFormatW(L"ExcludeClipboardContentFromMonitorProcessing");
+  const UINT viewer_ignore = RegisterClipboardFormatW(L"Clipboard Viewer Ignore");
+  const UINT can_include = RegisterClipboardFormatW(L"CanIncludeInClipboardHistory");
+  const UINT can_upload = RegisterClipboardFormatW(L"CanUploadToCloudClipboard");
+  fields << ",\"exclude\":" << (exclude && IsClipboardFormatAvailable(exclude) ? "true" : "false");
+  fields << ",\"viewerIgnore\":"
+         << (viewer_ignore && IsClipboardFormatAvailable(viewer_ignore) ? "true" : "false");
+  const bool has_drop = IsClipboardFormatAvailable(CF_HDROP) != FALSE;
+  if (!open_clipboard_with_retry(nullptr)) {
+    fields << ",\"opened\":false";
+    return fields.str();
+  }
+  fields << ",\"opened\":true";
+  fields << ",\"canInclude\":" << read_dword_format(can_include);
+  fields << ",\"canUpload\":" << read_dword_format(can_upload);
+  fields << ",\"files\":[";
+  if (has_drop) {
+    HANDLE data = GetClipboardData(CF_HDROP);
+    const SIZE_T size = data ? GlobalSize(data) : 0;
+    const auto* bytes = data ? static_cast<const unsigned char*>(GlobalLock(data)) : nullptr;
+    if (bytes && size >= sizeof(DropFilesHeader)) {
+      const auto* header = reinterpret_cast<const DropFilesHeader*>(bytes);
+      bool first = true;
+      if (header->wide && header->files_offset < size) {
+        const auto* cursor = reinterpret_cast<const wchar_t*>(bytes + header->files_offset);
+        const auto* end = reinterpret_cast<const wchar_t*>(bytes + size);
+        while (cursor < end && *cursor) {
+          const wchar_t* start = cursor;
+          while (cursor < end && *cursor) ++cursor;
+          if (!first) fields << ",";
+          first = false;
+          fields << "\"" << json_escape(to_utf8(std::wstring(start, cursor))) << "\"";
+          ++cursor;
+        }
+      }
+    }
+    if (bytes) GlobalUnlock(data);
+  }
+  fields << "]";
+  CloseClipboard();
+  return fields.str();
+}
+
+// Created on the message thread in main(): clipboard messages sent to the owner
+// (WM_DESTROYCLIPBOARD) must be pumped or the sender would block.
+HWND clipboard_window = nullptr;
+
+HWND clipboard_owner_window() { return clipboard_window; }
+
+int hex_value(char character) {
+  if (character >= '0' && character <= '9') return character - '0';
+  if (character >= 'a' && character <= 'f') return character - 'a' + 10;
+  if (character >= 'A' && character <= 'F') return character - 'A' + 10;
+  return -1;
+}
+
+// setfiles <id> <hex utf-8, paths separated by \n> — puts the paths on the
+// clipboard as CF_HDROP (Explorer "copy"), so a paste in Explorer copies them.
+bool set_clipboard_files(const std::string& hex) {
+  if (hex.empty() || hex.size() % 2 != 0) return false;
+  std::string utf8;
+  utf8.reserve(hex.size() / 2);
+  for (size_t index = 0; index < hex.size(); index += 2) {
+    const int high = hex_value(hex[index]);
+    const int low = hex_value(hex[index + 1]);
+    if (high < 0 || low < 0) return false;
+    utf8.push_back(static_cast<char>((high << 4) | low));
+  }
+  const int wide_length = MultiByteToWideChar(CP_UTF8, 0, utf8.data(), static_cast<int>(utf8.size()),
+                                              nullptr, 0);
+  if (wide_length <= 0) return false;
+  std::wstring joined(static_cast<size_t>(wide_length), L'\0');
+  MultiByteToWideChar(CP_UTF8, 0, utf8.data(), static_cast<int>(utf8.size()), joined.data(),
+                      wide_length);
+  std::wstring list;
+  size_t start = 0;
+  while (start <= joined.size()) {
+    size_t end = joined.find(L'\n', start);
+    if (end == std::wstring::npos) end = joined.size();
+    if (end > start) {
+      list.append(joined, start, end - start);
+      list.push_back(L'\0');
+    }
+    start = end + 1;
+  }
+  if (list.empty() || !clipboard_owner_window()) return false;
+  list.push_back(L'\0');
+  const SIZE_T bytes = sizeof(DropFilesHeader) + list.size() * sizeof(wchar_t);
+  HGLOBAL memory = GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, bytes);
+  if (!memory) return false;
+  auto* pointer = static_cast<unsigned char*>(GlobalLock(memory));
+  if (!pointer) {
+    GlobalFree(memory);
+    return false;
+  }
+  auto* header = reinterpret_cast<DropFilesHeader*>(pointer);
+  header->files_offset = sizeof(DropFilesHeader);
+  header->wide = TRUE;
+  memcpy(pointer + sizeof(DropFilesHeader), list.data(), list.size() * sizeof(wchar_t));
+  GlobalUnlock(memory);
+  if (!open_clipboard_with_retry(clipboard_owner_window())) {
+    GlobalFree(memory);
+    return false;
+  }
+  EmptyClipboard();
+  const bool ok = SetClipboardData(CF_HDROP, memory) != nullptr;
+  if (ok) {
+    // Ask Explorer for a copy, not a move, when pasting.
+    const UINT effect_format = RegisterClipboardFormatW(L"Preferred DropEffect");
+    HGLOBAL effect = GlobalAlloc(GMEM_MOVEABLE, sizeof(DWORD));
+    if (effect_format && effect) {
+      if (auto* value = static_cast<DWORD*>(GlobalLock(effect))) {
+        *value = 1;  // DROPEFFECT_COPY
+        GlobalUnlock(effect);
+        if (!SetClipboardData(effect_format, effect)) GlobalFree(effect);
+      } else {
+        GlobalFree(effect);
+      }
+    }
+  } else {
+    GlobalFree(memory);
+  }
+  CloseClipboard();
+  return ok;
+}
+
+// ---- clipboard snapshot (super panel selection capture) ----
+// clipsnap <id> save|restore|drop — copies every memory-backed clipboard
+// format into this process and puts them back later, so the main process never
+// decodes or re-encodes a large image while the user waits for the panel.
+struct ClipboardFormatCopy {
+  UINT format;
+  std::vector<uint8_t> data;
+};
+std::vector<ClipboardFormatCopy> clipboard_snapshot;
+bool clipboard_snapshot_valid = false;
+constexpr size_t kClipboardSnapshotLimit = 512u << 20;
+
+// Formats whose handle is a GDI object or private data, not an HGLOBAL; the
+// system re-synthesizes CF_BITMAP from the saved DIB.
+bool is_handle_format(UINT format) {
+  if (format >= 0xC000) {
+    // OLE bookkeeping formats point at the source's live data object.
+    wchar_t name[64]{};
+    if (GetClipboardFormatNameW(format, name, 64) > 0) {
+      const std::wstring value(name);
+      if (value == L"DataObject" || value == L"Ole Private Data" ||
+          value == L"OleClipboardPersistOnFlush") {
+        return true;
+      }
+    }
+  }
+  return format == CF_BITMAP || format == CF_METAFILEPICT || format == CF_PALETTE ||
+         format == CF_ENHMETAFILE || format == CF_OWNERDISPLAY || format == CF_DSPBITMAP ||
+         format == CF_DSPMETAFILEPICT || format == CF_DSPENHMETAFILE ||
+         (format >= CF_PRIVATEFIRST && format <= CF_PRIVATELAST) ||
+         (format >= CF_GDIOBJFIRST && format <= CF_GDIOBJLAST);
+}
+
+bool save_clipboard_snapshot(std::string& fields) {
+  clipboard_snapshot.clear();
+  clipboard_snapshot_valid = false;
+  if (!open_clipboard_with_retry(nullptr)) return false;
+  std::vector<UINT> formats;
+  for (UINT format = EnumClipboardFormats(0); format; format = EnumClipboardFormats(format)) {
+    formats.push_back(format);
+  }
+  const auto has = [&formats](UINT format) {
+    return std::find(formats.begin(), formats.end(), format) != formats.end();
+  };
+  const bool unicode = has(CF_UNICODETEXT);
+  const bool dib_v5 = has(CF_DIBV5);
+  size_t total = 0;
+  for (const UINT format : formats) {
+    if (is_handle_format(format)) continue;
+    // Synthesized from CF_UNICODETEXT / CF_DIBV5 again on demand.
+    if (unicode && (format == CF_TEXT || format == CF_OEMTEXT)) continue;
+    if (dib_v5 && format == CF_DIB) continue;
+    HANDLE data = GetClipboardData(format);
+    if (!data) continue;
+    const SIZE_T size = GlobalSize(data);
+    if (!size || total + size > kClipboardSnapshotLimit) continue;
+    const void* pointer = GlobalLock(data);
+    if (!pointer) continue;
+    ClipboardFormatCopy copy{format, std::vector<uint8_t>(size)};
+    memcpy(copy.data.data(), pointer, size);
+    GlobalUnlock(data);
+    total += size;
+    clipboard_snapshot.push_back(std::move(copy));
+  }
+  CloseClipboard();
+  clipboard_snapshot_valid = true;
+  fields = "\"formats\":" + std::to_string(clipboard_snapshot.size()) +
+           ",\"bytes\":" + std::to_string(total);
+  return true;
+}
+
+bool restore_clipboard_snapshot() {
+  if (!clipboard_snapshot_valid || !clipboard_owner_window()) return false;
+  // On failure the snapshot is kept so the caller can retry.
+  if (!open_clipboard_with_retry(clipboard_owner_window())) return false;
+  EmptyClipboard();
+  for (const auto& copy : clipboard_snapshot) {
+    HGLOBAL memory = GlobalAlloc(GMEM_MOVEABLE, copy.data.size());
+    if (!memory) continue;
+    void* pointer = GlobalLock(memory);
+    if (!pointer) {
+      GlobalFree(memory);
+      continue;
+    }
+    memcpy(pointer, copy.data.data(), copy.data.size());
+    GlobalUnlock(memory);
+    if (!SetClipboardData(copy.format, memory)) GlobalFree(memory);
+  }
+  CloseClipboard();
+  clipboard_snapshot.clear();
+  clipboard_snapshot_valid = false;
+  return true;
+}
+
+// Whether any modifier (or Space) is physically held, so a simulated Ctrl+C
+// fired from a hotkey like Ctrl+Alt+Space is not seen as Ctrl+Alt+C.
+bool hotkey_keys_down() {
+  const int keys[] = {VK_CONTROL, VK_MENU, VK_SHIFT, VK_LWIN, VK_RWIN, VK_SPACE};
+  for (const int key : keys) {
+    if (GetAsyncKeyState(key) & 0x8000) return true;
+  }
+  return false;
 }
 
 bool send_key_chord(WORD virtual_key) {
@@ -506,8 +795,343 @@ bool capture_screen_to_pipe(long x, long y, long width, long height, const std::
   return ok;
 }
 
+// ---- clipboard image (history monitor) ----
+// clipimage <id> <maxPixels> <pipe> — reads the clipboard image here instead of
+// in the main process. A DIB is streamed as raw top-down BGRA (Electron's
+// toBitmap layout); a PNG-only clipboard is streamed as the PNG file. The pipe
+// receives a 16-byte header first: "DWCI", kind (1 = BGRA, 2 = PNG), width,
+// height (little-endian uint32), then the payload. Images above maxPixels are
+// refused before anything is copied. The response carries a 64-bit FNV-1a
+// hash of the payload so the main process does not hash megabytes itself.
+struct ClipboardImage {
+  uint32_t kind = 0;
+  uint32_t width = 0;
+  uint32_t height = 0;
+  std::vector<uint8_t> bytes;
+};
+
+uint64_t fnv1a(const uint8_t* data, size_t size) {
+  uint64_t hash = 1469598103934665603ull;
+  // Word-at-a-time keeps a 48 MB image well under 20 ms.
+  size_t index = 0;
+  for (; index + 8 <= size; index += 8) {
+    uint64_t word;
+    memcpy(&word, data + index, 8);
+    hash = (hash ^ word) * 1099511628211ull;
+  }
+  for (; index < size; ++index) hash = (hash ^ data[index]) * 1099511628211ull;
+  return hash;
+}
+
+uint32_t read_be32(const uint8_t* data) {
+  return (static_cast<uint32_t>(data[0]) << 24) | (static_cast<uint32_t>(data[1]) << 16) |
+         (static_cast<uint32_t>(data[2]) << 8) | static_cast<uint32_t>(data[3]);
+}
+
+// 32-bit uncompressed (or standard BGRA bitfields) DIB copied directly so the
+// alpha channel survives; true when handled.
+bool copy_dib32(const uint8_t* dib, SIZE_T size, uint64_t max_pixels, ClipboardImage& image,
+                std::string& error) {
+  if (size < sizeof(BITMAPINFOHEADER)) return false;
+  const auto* header = reinterpret_cast<const BITMAPINFOHEADER*>(dib);
+  if (header->biBitCount != 32 || header->biWidth <= 0 || header->biHeight == 0) return false;
+  size_t offset = header->biSize;
+  if (header->biCompression == BI_BITFIELDS) {
+    const uint8_t* masks = dib + sizeof(BITMAPINFOHEADER);
+    if (header->biSize == sizeof(BITMAPINFOHEADER)) offset += 12;
+    if (size < sizeof(BITMAPINFOHEADER) + 12) return false;
+    DWORD red, green, blue;
+    memcpy(&red, masks, 4);
+    memcpy(&green, masks + 4, 4);
+    memcpy(&blue, masks + 8, 4);
+    if (red != 0x00FF0000u || green != 0x0000FF00u || blue != 0x000000FFu) return false;
+  } else if (header->biCompression != BI_RGB) {
+    return false;
+  }
+  offset += static_cast<size_t>(header->biClrUsed) * 4;
+  const uint32_t width = static_cast<uint32_t>(header->biWidth);
+  const bool bottom_up = header->biHeight > 0;
+  const uint32_t height = static_cast<uint32_t>(bottom_up ? header->biHeight : -header->biHeight);
+  image.width = width;
+  image.height = height;
+  if (static_cast<uint64_t>(width) * height > max_pixels) {
+    error = "too-large";
+    return true;
+  }
+  const size_t row = static_cast<size_t>(width) * 4;
+  if (offset > size || (size - offset) / row < height) return false;
+  image.kind = 1;
+  image.bytes.resize(row * height);
+  for (uint32_t y = 0; y < height; ++y) {
+    const uint8_t* source = dib + offset + row * (bottom_up ? height - 1 - y : y);
+    memcpy(image.bytes.data() + row * y, source, row);
+  }
+  // Alpha only counts when the header declares an alpha mask (V4/V5 header);
+  // in a plain BI_RGB DIB the fourth byte is reserved, as Chromium treats it.
+  bool any_alpha = false;
+  if (header->biSize >= 56 && size >= 56) {
+    DWORD alpha_mask;
+    memcpy(&alpha_mask, dib + 52, 4);
+    if (alpha_mask == 0xFF000000u) {
+      for (size_t index = 3; index < image.bytes.size(); index += 4) {
+        if (image.bytes[index]) {
+          any_alpha = true;
+          break;
+        }
+      }
+    }
+  }
+  if (!any_alpha) {
+    for (size_t index = 3; index < image.bytes.size(); index += 4) image.bytes[index] = 255;
+  }
+  return true;
+}
+
+// Any other DIB: let GDI convert the synthesized CF_BITMAP to 32-bit BGRA.
+bool copy_bitmap(uint64_t max_pixels, ClipboardImage& image, std::string& error) {
+  const auto bitmap = static_cast<HBITMAP>(GetClipboardData(CF_BITMAP));
+  if (!bitmap) return false;
+  BITMAP info{};
+  if (!GetObjectW(bitmap, sizeof(info), &info) || info.bmWidth <= 0 || info.bmHeight <= 0) return false;
+  image.width = static_cast<uint32_t>(info.bmWidth);
+  image.height = static_cast<uint32_t>(info.bmHeight);
+  if (static_cast<uint64_t>(image.width) * image.height > max_pixels) {
+    error = "too-large";
+    return true;
+  }
+  BITMAPINFO request{};
+  request.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+  request.bmiHeader.biWidth = info.bmWidth;
+  request.bmiHeader.biHeight = -info.bmHeight;
+  request.bmiHeader.biPlanes = 1;
+  request.bmiHeader.biBitCount = 32;
+  request.bmiHeader.biCompression = BI_RGB;
+  image.bytes.resize(static_cast<size_t>(image.width) * image.height * 4);
+  HDC dc = GetDC(nullptr);
+  const int lines = GetDIBits(dc, bitmap, 0, image.height, image.bytes.data(), &request, DIB_RGB_COLORS);
+  ReleaseDC(nullptr, dc);
+  if (lines != static_cast<int>(image.height)) return false;
+  for (size_t index = 3; index < image.bytes.size(); index += 4) image.bytes[index] = 255;
+  image.kind = 1;
+  return true;
+}
+
+bool read_clipboard_image(uint64_t max_pixels, ClipboardImage& image, std::string& error) {
+  if (!open_clipboard_with_retry(nullptr)) {
+    error = "clipboard-busy";
+    return false;
+  }
+  bool handled = false;
+  // PNG first, like Chromium's clipboard reader: it keeps real alpha, and
+  // storing it needs no re-encoding.
+  const UINT png_format = RegisterClipboardFormatW(L"PNG");
+  if (png_format && IsClipboardFormatAvailable(png_format)) {
+    HANDLE data = GetClipboardData(png_format);
+    const SIZE_T size = data ? GlobalSize(data) : 0;
+    const auto* bytes = data ? static_cast<const uint8_t*>(GlobalLock(data)) : nullptr;
+    static const uint8_t kSignature[8] = {0x89, 'P', 'N', 'G', 0x0D, 0x0A, 0x1A, 0x0A};
+    if (bytes && size >= 24 && memcmp(bytes, kSignature, 8) == 0) {
+      handled = true;
+      image.width = read_be32(bytes + 16);
+      image.height = read_be32(bytes + 20);
+      if (static_cast<uint64_t>(image.width) * image.height > max_pixels) {
+        error = "too-large";
+      } else {
+        image.kind = 2;
+        image.bytes.assign(bytes, bytes + size);
+      }
+    }
+    if (bytes) GlobalUnlock(data);
+  }
+  for (const UINT format : {static_cast<UINT>(CF_DIBV5), static_cast<UINT>(CF_DIB)}) {
+    if (handled || !IsClipboardFormatAvailable(format)) continue;
+    HANDLE data = GetClipboardData(format);
+    const SIZE_T size = data ? GlobalSize(data) : 0;
+    const auto* bytes = data ? static_cast<const uint8_t*>(GlobalLock(data)) : nullptr;
+    if (bytes) {
+      handled = copy_dib32(bytes, size, max_pixels, image, error);
+      GlobalUnlock(data);
+    }
+  }
+  if (!handled && IsClipboardFormatAvailable(CF_BITMAP)) handled = copy_bitmap(max_pixels, image, error);
+  CloseClipboard();
+  if (!handled && error.empty()) error = "no-image";
+  return handled && error.empty();
+}
+
+bool send_clipboard_image(const std::string& max_value, const std::string& pipe_name, std::string& fields) {
+  std::string error;
+  uint64_t max_pixels = 0;
+  try {
+    max_pixels = std::stoull(max_value);
+  } catch (...) {
+    max_pixels = 0;
+  }
+  ClipboardImage image;
+  if (!max_pixels) error = "invalid-args";
+  else if (!valid_pipe_name(pipe_name)) error = "invalid-pipe-name";
+  bool ok = error.empty() && read_clipboard_image(max_pixels, image, error);
+  std::ostringstream out;
+  out << "\"width\":" << image.width << ",\"height\":" << image.height;
+  if (ok) {
+    char hash[17];
+    snprintf(hash, sizeof(hash), "%016llx",
+             static_cast<unsigned long long>(fnv1a(image.bytes.data(), image.bytes.size())));
+    const std::wstring path = L"\\\\.\\pipe\\" + std::wstring(pipe_name.begin(), pipe_name.end());
+    HANDLE pipe = open_pipe(path);
+    if (pipe == INVALID_HANDLE_VALUE) {
+      ok = false;
+      error = "pipe-open-failed";
+    } else {
+      uint8_t header[16] = {'D', 'W', 'C', 'I'};
+      memcpy(header + 4, &image.kind, 4);
+      memcpy(header + 8, &image.width, 4);
+      memcpy(header + 12, &image.height, 4);
+      ok = write_all(pipe, header, sizeof(header)) &&
+           write_all(pipe, image.bytes.data(), image.bytes.size());
+      FlushFileBuffers(pipe);
+      CloseHandle(pipe);
+      if (!ok) error = "pipe-write-failed";
+    }
+    out << ",\"format\":\"" << (image.kind == 2 ? "png" : "bgra") << "\",\"hash\":\"" << hash
+        << "\"";
+  }
+  if (!error.empty()) out << ",\"error\":\"" << error << "\"";
+  fields = out.str();
+  return ok;
+}
+
+
+// ---------------------------------------------------------------------------
+// Long right-press opens the super panel. While enabled, a real right button
+// press is held back: released before the threshold it is replayed as a normal
+// click (so context menus still work), moved beyond a few pixels or combined
+// with another button it is replayed as a press and then left alone (drags),
+// and held past the threshold it is reported and swallowed together with its
+// release. The hook callback, the thread timer and the replay message all run
+// on the message thread, so the state below needs no lock.
+// ---------------------------------------------------------------------------
+constexpr ULONG_PTR kRightReplayMarker = 0x44574B52;  // "DWKR"
+constexpr UINT kRightReplayMessage = WM_APP + 2;
+constexpr LONG kRightDragThreshold = 8;
+std::atomic<UINT> right_long_press_ms{0};
+enum class RightPress { idle, pending, fired, passthrough };
+RightPress right_state = RightPress::idle;
+POINT right_origin{};
+UINT_PTR right_timer = 0;
+// Replayed MOUSEEVENTF_RIGHTDOWN/UP flags not yet sent. SendInput runs from
+// the message loop instead of inside the hook callback.
+std::vector<DWORD> right_replay;
+
+void cancel_right_timer() {
+  if (right_timer) {
+    KillTimer(nullptr, right_timer);
+    right_timer = 0;
+  }
+}
+
+void queue_right_replay(DWORD flags) {
+  const bool was_empty = right_replay.empty();
+  right_replay.push_back(flags);
+  if (was_empty) PostThreadMessageW(message_thread_id, kRightReplayMessage, 0, 0);
+}
+
+void flush_right_replay() {
+  std::vector<INPUT> inputs;
+  for (const DWORD flags : right_replay) {
+    INPUT input{};
+    input.type = INPUT_MOUSE;
+    input.mi.dwFlags = flags;
+    input.mi.dwExtraInfo = kRightReplayMarker;
+    inputs.push_back(input);
+  }
+  right_replay.clear();
+  if (!inputs.empty()) SendInput(static_cast<UINT>(inputs.size()), inputs.data(), sizeof(INPUT));
+}
+
+// pending -> passthrough: give the held-back press to the system.
+void release_right_press() {
+  cancel_right_timer();
+  right_state = RightPress::passthrough;
+  queue_right_replay(MOUSEEVENTF_RIGHTDOWN);
+}
+
+void CALLBACK right_timer_proc(HWND, UINT, UINT_PTR, DWORD) {
+  cancel_right_timer();
+  if (right_state != RightPress::pending) return;
+  if (right_long_press_ms == 0) {
+    release_right_press();
+    return;
+  }
+  right_state = RightPress::fired;
+  std::ostringstream stream;
+  stream << "{\"type\":\"rclick\",\"action\":\"long\",\"x\":" << right_origin.x
+         << ",\"y\":" << right_origin.y << "}";
+  emit(stream.str());
+}
+
+// True when the event must be swallowed.
+bool handle_right_press(WPARAM event, const MSLLHOOKSTRUCT* info) {
+  if (info->dwExtraInfo == kRightReplayMarker) return false;
+  switch (event) {
+    case WM_RBUTTONDOWN: {
+      if (right_state != RightPress::idle) return false;
+      const UINT threshold = right_long_press_ms;
+      if (threshold == 0 || foreground_is_remote_desktop()) return false;
+      right_timer = SetTimer(nullptr, 0, threshold, right_timer_proc);
+      if (!right_timer) return false;
+      right_state = RightPress::pending;
+      right_origin = info->pt;
+      return true;
+    }
+    case WM_RBUTTONUP:
+      if (right_state == RightPress::pending) {
+        cancel_right_timer();
+        right_state = RightPress::idle;
+        queue_right_replay(MOUSEEVENTF_RIGHTDOWN);
+        queue_right_replay(MOUSEEVENTF_RIGHTUP);
+        return true;
+      }
+      if (right_state == RightPress::fired) {
+        right_state = RightPress::idle;
+        return true;
+      }
+      if (right_state == RightPress::passthrough) {
+        right_state = RightPress::idle;
+        // The replayed press is still queued; keep the release behind it.
+        if (!right_replay.empty()) {
+          queue_right_replay(MOUSEEVENTF_RIGHTUP);
+          return true;
+        }
+      }
+      return false;
+    case WM_MOUSEMOVE:
+      if (right_state == RightPress::pending &&
+          (std::abs(info->pt.x - right_origin.x) > kRightDragThreshold ||
+           std::abs(info->pt.y - right_origin.y) > kRightDragThreshold)) {
+        release_right_press();
+      }
+      return false;
+    case WM_LBUTTONDOWN:
+    case WM_MBUTTONDOWN:
+    case WM_XBUTTONDOWN:
+    case WM_MOUSEWHEEL:
+    case WM_MOUSEHWHEEL:
+      if (right_state == RightPress::pending) release_right_press();
+      return false;
+    default:
+      return false;
+  }
+}
 
 LRESULT CALLBACK mouse_proc(int code, WPARAM event, LPARAM data) {
+  if (code == HC_ACTION && event == WM_RBUTTONDOWN &&
+      reinterpret_cast<MSLLHOOKSTRUCT*>(data)->dwExtraInfo == kRightReplayMarker) {
+    // Our own replay; the original press was already reported as a click.
+    return CallNextHookEx(mouse_hook, code, event, data);
+  }
+  bool swallow = false;
+  if (code == HC_ACTION) swallow = handle_right_press(event, reinterpret_cast<MSLLHOOKSTRUCT*>(data));
   if (code == HC_ACTION && (event == WM_MBUTTONDOWN || event == WM_MBUTTONUP)) {
     const auto* info = reinterpret_cast<MSLLHOOKSTRUCT*>(data);
     std::string process_path;
@@ -528,6 +1152,7 @@ LRESULT CALLBACK mouse_proc(int code, WPARAM event, LPARAM data) {
     stream << "{\"type\":\"click\",\"x\":" << info->pt.x << ",\"y\":" << info->pt.y << "}";
     emit(stream.str());
   }
+  if (swallow) return 1;
   return CallNextHookEx(mouse_hook, code, event, data);
 }
 
@@ -541,7 +1166,9 @@ LRESULT CALLBACK keyboard_proc(int code, WPARAM event, LPARAM data) {
     const bool is_up = event == WM_KEYUP || event == WM_SYSKEYUP;
     const bool alt_down = (info->flags & LLKHF_ALTDOWN) != 0 ||
                           (GetAsyncKeyState(VK_MENU) & 0x8000) != 0;
-    if (is_space && is_down && alt_down) {
+    // Ctrl+Alt+Space belongs to the super panel (a normal global shortcut).
+    const bool ctrl_down = (GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0;
+    if (is_space && is_down && alt_down && !ctrl_down) {
       // Let a focused remote-desktop client forward the chord to the remote PC.
       if (!launcher_space_suppressed && foreground_is_remote_desktop()) {
         return CallNextHookEx(keyboard_hook, code, event, data);
@@ -926,6 +1553,8 @@ void command_loop() {
       respond(id, send_key_chord(VK_INSERT));
     } else if (command == "paste") {
       respond(id, send_key_chord('V'));
+    } else if (command == "keys") {
+      respond(id, true, std::string("\"down\":") + (hotkey_keys_down() ? "true" : "false"));
     } else if (command == "selection") {
       const std::string text = read_selected_text();
       respond(id, true, "\"text\":\"" + json_escape(text) + "\"");
@@ -952,6 +1581,16 @@ void command_loop() {
         launcher_hotkey_down = false;
         launcher_space_suppressed = false;
       }
+      respond(id, true);
+    } else if (command == "rclick") {
+      // rclick <id> <ms> — long right-press threshold; 0 turns it off.
+      UINT threshold = 0;
+      try {
+        threshold = static_cast<UINT>(std::stoul(value));
+      } catch (...) {
+        threshold = 0;
+      }
+      right_long_press_ms = threshold == 0 ? 0 : std::clamp<UINT>(threshold, 150, 3000);
       respond(id, true);
     } else if (command == "focus") {
       HWND window = nullptr;
@@ -1027,6 +1666,42 @@ void command_loop() {
         SendMessageW(pin_controller, kTopmostMessage, 0, reinterpret_cast<LPARAM>(&request));
         respond(id, request.ok, topmost_fields(request));
       }
+    } else if (command == "clipinfo") {
+      respond(id, true, clipboard_info_json());
+    } else if (command == "setfiles") {
+      respond(id, set_clipboard_files(value));
+    } else if (command == "clipimage") {
+      // clipimage <id> <maxPixels> <pipe>
+      std::string pipe_name;
+      input >> pipe_name;
+      std::string fields;
+      const bool ok = send_clipboard_image(value, pipe_name, fields);
+      respond(id, ok, fields);
+    } else if (command == "clipsnap") {
+      // clipsnap <id> save|restore|drop
+      std::string fields;
+      if (value == "save") {
+        respond(id, save_clipboard_snapshot(fields), fields);
+      } else if (value == "restore") {
+        respond(id, restore_clipboard_snapshot());
+      } else if (value == "drop") {
+        clipboard_snapshot.clear();
+        clipboard_snapshot.shrink_to_fit();
+        clipboard_snapshot_valid = false;
+        respond(id, true);
+      } else {
+        respond(id, false, "\"error\":\"invalid-mode\"");
+      }
+    } else if (command == "fg") {
+      // fg <id> — the current foreground window, so a paste can return to it.
+      std::string process_path;
+      std::string title;
+      foreground_context(process_path, title);
+      std::ostringstream fields;
+      fields << "\"hwnd\":\"" << reinterpret_cast<ULONG_PTR>(GetForegroundWindow())
+             << "\",\"title\":\"" << json_escape(title) << "\",\"process\":\""
+             << json_escape(process_path) << "\"";
+      respond(id, true, fields.str());
     } else if (command == "remote") {
       respond(id, true, std::string("\"remote\":") + (is_remote_session() ? "true" : "false"));
     } else if (command == "ping") {
@@ -1090,9 +1765,15 @@ int main() {
   emit("{\"type\":\"ready\"}");
   const HWND session_window = create_session_window();
   pin_controller = create_pin_controller();
+  clipboard_window = CreateWindowExW(0, L"STATIC", L"DockwispClipboard", 0, 0, 0, 0, 0,
+                                     HWND_MESSAGE, nullptr, GetModuleHandleW(nullptr), nullptr);
   std::thread reader(command_loop);
   MSG message{};
   while (running && GetMessageW(&message, nullptr, 0, 0) > 0) {
+    if (message.hwnd == nullptr && message.message == kRightReplayMessage) {
+      flush_right_replay();
+      continue;
+    }
     TranslateMessage(&message);
     DispatchMessageW(&message);
   }
@@ -1108,6 +1789,7 @@ int main() {
     WTSUnRegisterSessionNotification(session_window);
     DestroyWindow(session_window);
   }
+  if (clipboard_window) DestroyWindow(clipboard_window);
   UnhookWindowsHookEx(mouse_hook);
   UnhookWindowsHookEx(keyboard_hook);
   if (reader.joinable()) reader.join();

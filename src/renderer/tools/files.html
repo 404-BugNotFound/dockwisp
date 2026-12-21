@@ -1,0 +1,86 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="light">
+  <head>
+    <meta charset="UTF-8" />
+    <meta http-equiv="Content-Security-Policy" content="default-src 'self'; img-src 'self' data:; style-src 'self'; script-src 'self'" />
+    <title>文件工具</title>
+    <link rel="stylesheet" href="tool.css" />
+    <link rel="stylesheet" href="files.css" />
+    <script src="common.js" defer></script>
+    <script src="files.js" defer></script>
+  </head>
+  <body>
+    <header class="topbar">
+      <span class="brand">文件工具</span>
+      <div class="seg" role="group" aria-label="工具">
+        <button id="tabHash" class="seg-button" type="button" aria-pressed="true">哈希校验</button>
+        <button id="tabImage" class="seg-button" type="button" aria-pressed="false">图片压缩 / 缩放</button>
+      </div>
+      <div class="spacer"></div>
+      <button id="addFiles" class="soft-button" type="button">添加文件</button>
+      <button id="clearFiles" class="soft-button" type="button">清空</button>
+    </header>
+
+    <main id="hashView" class="main">
+      <section class="card col grow">
+        <div class="row">
+          <input id="expected" class="field mono grow" spellcheck="false" placeholder="粘贴要核对的 MD5 / SHA1 / SHA256（按长度自动识别）" />
+          <span id="compare" class="compare"></span>
+        </div>
+        <div id="hashList" class="scroll grow hash-list"></div>
+      </section>
+    </main>
+
+    <main id="imageView" class="main" hidden>
+      <section class="card image-opts">
+        <div class="card-title">压缩</div>
+        <label class="check">质量 <input id="quality" type="range" min="1" max="100" value="80" /> <span id="qualityValue" class="mono">80</span></label>
+        <label class="check">输出格式
+          <select id="format" class="field">
+            <option value="">保持原格式</option>
+            <option value="jpeg">JPG</option>
+            <option value="png">PNG</option>
+            <option value="webp">WebP</option>
+            <option value="avif">AVIF</option>
+          </select>
+        </label>
+        <label class="check"><input id="strip" type="checkbox" checked />去掉 EXIF / 定位等元数据</label>
+        <div class="card-title">缩放</div>
+        <select id="resizeMode" class="field">
+          <option value="none">不缩放</option>
+          <option value="percent">按百分比</option>
+          <option value="width">指定宽度</option>
+          <option value="height">指定高度</option>
+          <option value="fit">限制在宽 × 高以内</option>
+        </select>
+        <div id="resizeValueRow" class="row" hidden>
+          <input id="resizeValue" class="field num" type="number" min="1" value="50" />
+          <span id="resizeUnit" class="muted">%</span>
+        </div>
+        <div id="resizeFitRow" class="row" hidden>
+          <input id="maxWidth" class="field num" type="number" min="1" value="1920" />
+          <span class="muted">×</span>
+          <input id="maxHeight" class="field num" type="number" min="1" value="1080" />
+        </div>
+        <label id="enlargeRow" class="check" hidden><input id="enlarge" type="checkbox" />允许放大</label>
+        <div class="spacer-v"></div>
+        <button id="runImages" class="soft-button primary" type="button" disabled>开始处理</button>
+        <div class="muted small">原图不会被修改，结果保存在原图旁边（_compressed 或 _宽x高）。压缩后不比原图小时不会写出。</div>
+      </section>
+      <section class="card col grow">
+        <div class="scroll grow">
+          <table class="grid">
+            <thead><tr><th>文件</th><th class="size">结果</th><th class="ops"></th></tr></thead>
+            <tbody id="imageRows"></tbody>
+          </table>
+        </div>
+      </section>
+    </main>
+
+    <div id="dropHint" class="empty drop-hint">把文件拖到窗口里</div>
+    <footer class="statusbar">
+      <span id="status"></span>
+      <span>Esc 关闭</span>
+    </footer>
+  </body>
+</html>

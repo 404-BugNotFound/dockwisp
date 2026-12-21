@@ -27,6 +27,7 @@
   "dependencies": {
     "@electron/asar": "4.3.1",
     "iconv-lite": "0.7.3",
+    "jsqr": "1.4.0",
     "marked": "18.1.3",
     "onnxruntime-node": "1.29.0",
     "pinyin-pro": "3.29.5",

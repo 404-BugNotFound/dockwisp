@@ -42,7 +42,14 @@ interface ScreenshotState {
   // Opened from the launcher's 录屏 entry: the renderer opens the record
   // panel as soon as a region is confirmed.
   recordIntent: boolean;
+  // Opened as a picker: "color" picks one pixel, "qr" picks a region to decode.
+  pickMode: PickMode | null;
 }
+
+export type PickMode = "color" | "qr";
+export type PickResult =
+  | { kind: "color"; r: number; g: number; b: number }
+  | { kind: "qr"; pixels: Uint8Array; width: number; height: number };
 
 interface ImageRect {
   x: number;
@@ -93,6 +100,27 @@ function offscreenOrigin(): { x: number; y: number } {
 
 const wait = (milliseconds: number): Promise<void> =>
   new Promise((resolve) => setTimeout(resolve, milliseconds));
+
+const MAX_PICK_PIXELS = 8192 * 8192;
+
+/** Validate what the overlay sends back from a color / QR pick. */
+function parsePickResult(raw: unknown): PickResult | null {
+  if (!raw || typeof raw !== "object") return null;
+  const data = raw as Record<string, unknown>;
+  if (data.kind === "color") {
+    const [r, g, b] = [data.r, data.g, data.b].map(Number);
+    if (![r, g, b].every((v) => Number.isInteger(v) && v >= 0 && v <= 255)) return null;
+    return { kind: "color", r, g, b };
+  }
+  if (data.kind === "qr" && data.pixels instanceof Uint8Array) {
+    const width = Number(data.width);
+    const height = Number(data.height);
+    if (!Number.isInteger(width) || !Number.isInteger(height) || width < 1 || height < 1) return null;
+    if (width * height > MAX_PICK_PIXELS || data.pixels.length !== width * height * 4) return null;
+    return { kind: "qr", pixels: data.pixels, width, height };
+  }
+  return null;
+}
 
 const TIMING_LOG_MAX_BYTES = 256 * 1024;
 
@@ -177,6 +205,8 @@ export class ScreenshotController {
   // The display captured in the most recent open(); needed to map the overlay's
   // image-pixel coordinates back to DIP screen coordinates for pin / long shot.
   private captureDisplayInfo: Electron.Display | null = null;
+  private pickHandler: ((result: PickResult) => void) | null = null;
+  private pickCancel: (() => void) | null = null;
   private readonly pins = new PinWindowManager();
   private longSession: LongCaptureSession | null = null;
   private readonly recorder = new RecordController({
@@ -248,14 +278,35 @@ export class ScreenshotController {
    * is set when the capture is started from inside the launcher. The global
    * hotkey leaves it alone so the launcher itself can be captured.
    */
-  open(hideLauncher = false, recordIntent = false): void {
+  open(hideLauncher = false, recordIntent = false, pickMode: PickMode | null = null): void {
     const token = ++this.captureToken;
-    void this.capture(token, hideLauncher, recordIntent).catch((error) => {
+    if (!pickMode) this.dropPick(true);
+    void this.capture(token, hideLauncher, recordIntent, pickMode).catch((error) => {
+      this.dropPick(true);
       dialog.showErrorBox(
         "截图失败",
         error instanceof Error ? error.message : String(error),
       );
     });
+  }
+
+  /**
+   * Reuse the capture overlay as a picker: the color picker reports the pixel
+   * under a click, the QR picker reports the selected region's pixels.
+   * `onCancel` runs when the overlay closes without a result.
+   */
+  openPicker(mode: PickMode, onResult: (result: PickResult) => void, onCancel?: () => void): void {
+    this.dropPick(true);
+    this.pickHandler = onResult;
+    this.pickCancel = onCancel ?? null;
+    this.open(true, false, mode);
+  }
+
+  private dropPick(cancelled: boolean): void {
+    const cancel = this.pickCancel;
+    this.pickHandler = null;
+    this.pickCancel = null;
+    if (cancelled && cancel) cancel();
   }
 
   /**
@@ -348,6 +399,7 @@ export class ScreenshotController {
     token: number,
     hideLauncher: boolean,
     recordIntent = false,
+    pickMode: PickMode | null = null,
   ): Promise<void> {
     const timing = new CaptureTiming(this.lastOpenAt);
     this.lastOpenAt = Date.now();
@@ -422,6 +474,7 @@ export class ScreenshotController {
       windowRects: hover.windowRects,
       cursor: hover.cursor,
       recordIntent,
+      pickMode,
     };
 
     let placed = false;
@@ -598,6 +651,8 @@ export class ScreenshotController {
 
   private closeOverlay(): void {
     this.resetOverlay();
+    // A picker closed without sending a result was cancelled.
+    this.dropPick(true);
     // The user dismissed the overlay, so the next hotkey press is a new press,
     // not auto-repeat from a held key; let it through immediately.
     this.lastHotkeyAt = 0;
@@ -615,6 +670,15 @@ export class ScreenshotController {
   private registerIpc(): void {
     ipcMain.on("screenshot:close", (event) => {
       if (this.fromOverlay(event)) this.closeOverlay();
+    });
+
+    ipcMain.on("screenshot:pick-result", (event, raw: unknown) => {
+      if (!this.fromOverlay(event)) return;
+      const handler = this.pickHandler;
+      this.dropPick(false);
+      this.closeOverlay();
+      const result = parsePickResult(raw);
+      if (handler && result) handler(result);
     });
 
     ipcMain.on("screenshot:ready", (event) => {

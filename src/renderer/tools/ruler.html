@@ -1,0 +1,26 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="light">
+  <head>
+    <meta charset="UTF-8" />
+    <meta http-equiv="Content-Security-Policy" content="default-src 'self'; img-src 'self' data:; style-src 'self'; script-src 'self'" />
+    <title>屏幕尺子</title>
+    <link rel="stylesheet" href="tool.css" />
+    <link rel="stylesheet" href="ruler.css" />
+    <script src="common.js" defer></script>
+    <script src="ruler.js" defer></script>
+  </head>
+  <body class="ruler">
+    <canvas id="scale"></canvas>
+    <div class="ruler-tools">
+      <span id="readout" class="readout mono"></span>
+      <span class="grip" title="拖动移动尺子；方向键微调"><svg viewBox="0 0 24 24"><path d="M12 3v18M3 12h18M12 3l-3 3M12 3l3 3M12 21l-3-3M12 21l3-3M3 12l3-3M3 12l3 3M21 12l-3-3M21 12l-3 3"/></svg></span>
+      <button id="unit" class="icon-button" type="button" title="切换单位 px / 物理像素">px</button>
+      <button id="rotate" class="icon-button" type="button" title="横竖切换 (R)；Ctrl+方向键改长度">
+        <svg viewBox="0 0 24 24"><path d="M20 12a8 8 0 1 1-2.3-5.7M20 4v5h-5"/></svg>
+      </button>
+      <button id="close" class="icon-button" type="button" title="关闭 (Esc)">
+        <svg viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18"/></svg>
+      </button>
+    </div>
+  </body>
+</html>

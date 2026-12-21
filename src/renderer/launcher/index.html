@@ -113,6 +113,14 @@
             <span>窗口置顶快捷键</span>
             <input id="topmost-hotkey" type="text" placeholder="Ctrl+Alt+T" />
           </label>
+          <label class="full-row-field">
+            <span>超级面板快捷键 <small>选中文字、链接或文件后按下，列出可用动作；留空则不注册</small></span>
+            <input id="super-panel-hotkey" type="text" placeholder="Ctrl+Alt+Space" />
+          </label>
+          <label class="toggle-row">
+            <span><strong>长按右键呼出超级面板</strong><small>按住右键约 0.35 秒弹出；短按仍是右键菜单，按住拖动不受影响</small></span>
+            <input id="right-long-press" type="checkbox" class="toggle" />
+          </label>
           <div class="position-row">
             <span><strong>窗口位置</strong><small>拖动搜索栏边缘或尾部图标可移动并记住位置</small></span>
             <button id="reset-position" class="soft-button" type="button">还原默认位置</button>
@@ -128,6 +136,7 @@
             <span id="hotkey-state" class="health-badge">快捷键状态未知</span>
             <span id="screenshot-hotkey-state" class="health-badge">截图快捷键状态未知</span>
             <span id="topmost-hotkey-state" class="health-badge">置顶快捷键状态未知</span>
+            <span id="super-panel-hotkey-state" class="health-badge">超级面板快捷键状态未知</span>
             <span id="helper-state" class="health-badge">输入服务状态未知</span>
           </div>
           <div class="appearance-row">
@@ -172,6 +181,35 @@
           <div id="translation-diagnostics" class="diagnostic-box">尚无中键诊断数据</div>
         </article>
 
+        <article class="setting-card clipboard-settings-card">
+          <div class="card-heading">
+            <span class="card-icon">⎘</span>
+            <div><h2>剪贴板历史</h2><p>记录复制过的文本、文件和图片，加密保存在本机</p></div>
+          </div>
+          <label class="toggle-row prominent-toggle">
+            <span><strong>记录剪贴板历史</strong><small>文本/文件最多 500 条，图片 50 张，保留 30 天；密码管理器标记的内容不记录</small></span>
+            <input id="clipboard-enabled" type="checkbox" class="toggle" />
+          </label>
+          <label class="full-row-field">
+            <span>打开剪贴板历史的快捷键 <small>留空则不注册</small></span>
+            <input id="clipboard-hotkey" type="text" placeholder="Alt+V" />
+          </label>
+          <div class="health-row">
+            <span id="clipboard-hotkey-state" class="health-badge">剪贴板快捷键状态未知</span>
+          </div>
+          <label class="full-row-field">
+            <span>粘贴为纯文本快捷键 <small>去格式后粘贴到当前窗口；留空则不注册（默认留空）</small></span>
+            <input id="plain-text-hotkey" type="text" placeholder="未绑定" />
+          </label>
+          <div class="health-row">
+            <span id="plain-text-hotkey-state" class="health-badge">纯文本粘贴快捷键状态未知</span>
+          </div>
+          <div class="position-row">
+            <span><strong>清空历史</strong><small>删除全部已保存的记录</small></span>
+            <button id="clear-clipboard" class="soft-button" type="button">清空</button>
+          </div>
+        </article>
+
         <article class="setting-card content-card">
           <div class="card-heading">
             <span class="card-icon">✦</span>
@@ -193,6 +231,64 @@
           </div>
           <div id="custom-items-list" class="custom-items-list" role="list"></div>
           <div id="custom-items-empty" class="custom-items-empty">尚未添加本地应用或索引目录</div>
+        </article>
+
+        <article class="setting-card phrases-card">
+          <div class="card-heading">
+            <span class="card-icon">✎</span>
+            <div><h2>快捷短语</h2><p>在搜索框输入缩写或标题，回车粘贴到之前的窗口</p></div>
+          </div>
+          <form id="phrase-form" class="entry-form">
+            <input id="phrase-abbr" type="text" placeholder="缩写，如 addr" spellcheck="false" autocomplete="off" />
+            <input id="phrase-title" type="text" placeholder="标题，如 公司地址" autocomplete="off" />
+            <textarea id="phrase-content" rows="3" placeholder="内容，可用 {date} {time} {datetime} {weekday} {clipboard}"></textarea>
+            <div class="entry-form-actions">
+              <button id="phrase-cancel" class="soft-button" type="button" hidden>取消编辑</button>
+              <button id="phrase-save" class="soft-button" type="submit">添加短语</button>
+            </div>
+          </form>
+          <div class="custom-items-heading">
+            <strong>已保存短语</strong>
+            <span id="phrase-count">0 条</span>
+          </div>
+          <div id="phrase-list" class="custom-items-list" role="list"></div>
+          <div id="phrase-empty" class="custom-items-empty">还没有快捷短语</div>
+        </article>
+
+        <article class="setting-card web-shortcuts-card">
+          <div class="card-heading">
+            <span class="card-icon">⌕</span>
+            <div><h2>网页快开</h2><p>输入「关键字 搜索词」，回车用默认浏览器打开</p></div>
+          </div>
+          <form id="web-form" class="entry-form">
+            <input id="web-keyword" type="text" placeholder="关键字，如 bd" spellcheck="false" autocomplete="off" />
+            <input id="web-title" type="text" placeholder="名称，如 百度" autocomplete="off" />
+            <input id="web-url" class="entry-wide" type="text" placeholder="https://www.baidu.com/s?wd={query}" spellcheck="false" autocomplete="off" />
+            <div class="entry-form-actions">
+              <button id="web-reset" class="soft-button" type="button">恢复默认</button>
+              <button id="web-cancel" class="soft-button" type="button" hidden>取消编辑</button>
+              <button id="web-save" class="soft-button" type="submit">添加</button>
+            </div>
+          </form>
+          <div class="custom-items-heading">
+            <strong>已配置</strong>
+            <span id="web-count">0 个</span>
+          </div>
+          <div id="web-list" class="custom-items-list" role="list"></div>
+          <div id="web-empty" class="custom-items-empty">没有网页快开</div>
+        </article>
+
+        <article class="setting-card bindings-card">
+          <div class="card-heading">
+            <span class="card-icon">⌘</span>
+            <div><h2>别名与快捷键</h2><p>在搜索结果上右键「设置别名/快捷键」添加</p></div>
+          </div>
+          <div class="custom-items-heading">
+            <strong>已绑定</strong>
+            <span id="binding-count">0 个</span>
+          </div>
+          <div id="binding-list" class="custom-items-list" role="list"></div>
+          <div id="binding-empty" class="custom-items-empty">还没有别名或快捷键</div>
         </article>
 
         <article class="setting-card record-settings-card">

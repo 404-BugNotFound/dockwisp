@@ -66,6 +66,12 @@ import { registerUpdater } from "./updater";
 import { diagLog } from "./diag-log";
 import { HostsController } from "./hosts-controller";
 import { DiffController } from "./diff-controller";
+import { ToolsController } from "./tools-controller";
+import { SuperPanelController } from "./super-panel-controller";
+import { rightLongPressThreshold } from "../core/super-panel";
+import { isProcessableImage } from "./file-actions";
+import { pathExistsSoon } from "./path-probe";
+import { broadcastToolTheme } from "./tool-windows";
 import { isVideoFile, registerVideoMediaScheme, VideoEditorController } from "./video-editor-controller";
 import { verifyFfmpeg } from "./ffmpeg";
 import { ConvertController } from "./convert-controller";
@@ -80,6 +86,30 @@ import {
 } from "./custom-items";
 import { CurrencyRates } from "./currency";
 import { FILE_SEARCH_PAGE_SIZE, FileSearch, type FileSearchResult } from "./file-search";
+import { ClipboardHistory } from "./clipboard-history";
+import {
+  killPortProcess,
+  lookupAdapters,
+  lookupPort,
+  lookupPublicIp,
+} from "./net-tools";
+import { buildIpRows, describePortGroup, killConfirmStep, parseIpQuery, parsePortQuery, type KillTicket } from "../core/net-tools";
+import { isBlankPlainText, plainTextFromClipboard } from "../core/plain-text";
+import { clipboardPreview, relativeTime } from "../core/clipboard-history";
+import { expandPhrase, matchQuickPhrases } from "../core/quick-phrases";
+import { DEFAULT_WEB_SHORTCUTS, matchWebShortcut } from "../core/web-shortcuts";
+import {
+  bindingConflict,
+  matchAliases,
+  upsertBinding,
+  type ShortcutBinding,
+} from "../core/shortcut-bindings";
+import { appHotkeySlots, changedHotkeySlots, hotkeyConflictMessage } from "../core/hotkey-conflicts";
+import {
+  CLIPBOARD_CANDIDATE_WINDOW_MS,
+  clipboardCandidates,
+  type ClipboardCandidateType,
+} from "../core/clipboard-candidates";
 import { MouseHelper } from "./mouse-helper";
 import { recognizeImageFile } from "./ocr";
 import { PluginHost } from "./plugin-host";
@@ -187,10 +217,30 @@ let suppressLauncherPositionSaveUntil = 0;
 // Forces the launcher into the foreground through the native input helper;
 // assigned once the helper has started.
 let activateLauncher: () => void | Promise<unknown> = () => undefined;
+// Remembers the window the user was in before the launcher took focus, so a
+// clipboard paste can go back there; assigned once the helper has started.
+let captureForeground: () => void = () => undefined;
+let openClipboardHistory: () => void = () => undefined;
+// Converts the clipboard to plain text and pastes it into the previous window;
+// assigned once the clipboard history exists.
+let pastePlainTextToForeground: () => void = () => undefined;
+let registeredPlainTextHotkey = "";
+// Reads the current selection and shows the super panel; assigned with the tool windows.
+let openSuperPanel: () => void = () => undefined;
+let applyRightLongPress: (settings: AppSettings) => void = () => undefined;
+let registeredSuperPanelHotkey = "";
+// Opens the QR code tool with text to encode; assigned with the tool windows.
+let openQrCode: (text: string) => void = () => undefined;
+let registeredClipboardHotkey = "";
+// Runs a result bound to a global hotkey; assigned with the IPC handlers.
+let runBoundShortcut: (binding: ShortcutBinding) => void = () => undefined;
+// Hotkeys of shortcutBindings that failed to register (taken by another app).
+let failedBindingHotkeys: string[] = [];
 
 /** Show the launcher at its persisted position (or the default when unset). */
 function summonLauncher(openSettings = false): void {
   if (launcher) {
+    captureForeground();
     suppressLauncherPositionSaveUntil = Date.now() + 450;
     showLauncher(launcher, openSettings, getLauncherPosition(), activateLauncher);
   }
@@ -1000,6 +1050,128 @@ const VIDEO_EDITOR_ICON_URL =
     '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#8a8f9f" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="5" width="18" height="14" rx="2"/><path d="M3 9h18M7 5v4M12 5v4M17 5v4"/><path d="m10.5 12 4 2.5-4 2.5z"/></svg>',
   );
 
+const CLIPBOARD_ICON_URL =
+  "data:image/svg+xml," +
+  encodeURIComponent(
+    '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#8a8f9f" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="5" y="4" width="14" height="17" rx="2"/><path d="M9 4V3h6v1M9 10h6M9 14h6M9 18h3"/></svg>',
+  );
+
+const PHRASE_ICON_URL =
+  "data:image/svg+xml," +
+  encodeURIComponent(
+    '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#8a8f9f" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 6h16M4 11h10M4 16h7"/><path d="m15 19 5-5-2-2-5 5v2Z"/></svg>',
+  );
+
+const WEB_ICON_URL =
+  "data:image/svg+xml," +
+  encodeURIComponent(
+    '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#8a8f9f" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3c2.5 2.6 3.8 5.6 3.8 9s-1.3 6.4-3.8 9c-2.5-2.6-3.8-5.6-3.8-9S9.5 5.6 12 3Z"/></svg>',
+  );
+
+const FILES_ICON_URL =
+  "data:image/svg+xml," +
+  encodeURIComponent(
+    '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#8a8f9f" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z"/></svg>',
+  );
+
+function toolIconUrl(paths: string): string {
+  return (
+    "data:image/svg+xml," +
+    encodeURIComponent(
+      `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#8a8f9f" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">${paths}</svg>`,
+    )
+  );
+}
+
+const PORT_ICON_URL = toolIconUrl(
+  '<circle cx="7" cy="7" r="2"/><circle cx="17" cy="7" r="2"/><path d="M7 9v5a5 5 0 0 0 5 5h0M17 9v5"/><path d="M4 21h6"/>',
+);
+
+const IP_ICON_URL = toolIconUrl(
+  '<circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3c2.5 2.6 3.8 5.6 3.8 9s-1.3 6.4-3.8 9c-2.5-2.6-3.8-5.6-3.8-9S9.5 5.6 12 3Z"/>',
+);
+
+const PLAIN_TEXT_ICON_URL = toolIconUrl(
+  '<path d="M4 5h12M4 10h9M4 15h12M4 20h7"/><path d="m17 18 2 2 3-4"/>',
+);
+
+type ToolId = "color-picker" | "ruler" | "qrcode" | "regex" | "json" | "notes" | "env" | "rename" | "hash" | "image-compress";
+
+/** The tool windows (ToolsController), listed in search and the Dockwisp center. */
+const TOOL_ENTRIES: Array<{ id: ToolId; title: string; subtitle: string; icon: string }> = [
+  {
+    id: "color-picker",
+    title: "取色器",
+    subtitle: "屏幕取色，复制 HEX / RGB / HSL",
+    icon: '<path d="m14.5 5.5 4 4M4 20l1-4 9.5-9.5a2.1 2.1 0 0 1 3 3L8 19Z"/><path d="m16 3 5 5"/>',
+  },
+  {
+    id: "ruler",
+    title: "屏幕尺子",
+    subtitle: "置顶的半透明尺子，量取屏幕像素",
+    icon: '<rect x="2.5" y="8" width="19" height="8" rx="1.5"/><path d="M6.5 8v3M10.5 8v4M14.5 8v3M18.5 8v4"/>',
+  },
+  {
+    id: "qrcode",
+    title: "二维码",
+    subtitle: "文字生成二维码 · 框选屏幕或图片识别",
+    icon: '<rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><path d="M14 14h3v3M21 14v.01M17 21h4v-4M14 18v3"/>',
+  },
+  {
+    id: "regex",
+    title: "正则测试",
+    subtitle: "实时高亮匹配、分组与替换结果",
+    icon: '<path d="M17 3v8M13.5 5l7 4M13.5 9l7-4"/><rect x="3" y="15" width="6" height="6" rx="1"/>',
+  },
+  {
+    id: "json",
+    title: "JSON 格式化",
+    subtitle: "格式化 / 压缩 / 键排序，定位错误行列",
+    icon: '<path d="M8 3H7a2 2 0 0 0-2 2v4a2 2 0 0 1-2 2 2 2 0 0 1 2 2v4a2 2 0 0 0 2 2h1M16 3h1a2 2 0 0 1 2 2v4a2 2 0 0 0 2 2 2 2 0 0 0-2 2v4a2 2 0 0 1-2 2h-1"/>',
+  },
+  {
+    id: "notes",
+    title: "便签",
+    subtitle: "桌面便签与待办，可置顶",
+    icon: '<path d="M5 3h14a2 2 0 0 1 2 2v10l-6 6H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2Z"/><path d="M15 21v-6h6M7 8h10M7 12h6"/>',
+  },
+  {
+    id: "env",
+    title: "环境变量",
+    subtitle: "编辑用户 / 系统环境变量，PATH 按条目编辑",
+    icon: '<rect x="3" y="4" width="18" height="16" rx="2"/><path d="m7 9 3 3-3 3M12 15h5"/>',
+  },
+  {
+    id: "rename",
+    title: "批量重命名",
+    subtitle: "拖入文件，按规则预览后批量改名",
+    icon: '<path d="M4 7V5h11v2M9.5 5v14M7 19h5"/><path d="m15 17 4-4 2 2-4 4h-2Z"/>',
+  },
+  {
+    id: "hash",
+    title: "文件哈希校验",
+    subtitle: "计算 MD5 / SHA1 / SHA256，粘贴校验值自动比对",
+    icon: '<path d="M10 3 8 21M16 3l-2 18M4 8.5h16M3.5 15.5h16"/>',
+  },
+  {
+    id: "image-compress",
+    title: "图片压缩 / 缩放",
+    subtitle: "批量压缩 JPG / PNG / WebP / AVIF，按比例或尺寸缩放",
+    icon: '<rect x="3" y="3" width="18" height="18" rx="2"/><circle cx="9" cy="9" r="2"/><path d="m21 15-5-5L5 21"/>',
+  },
+];
+
+/** A JSON array of paths from a match payload; [] for anything else. */
+function parseFileList(payload: string): string[] {
+  if (!payload.startsWith("[")) return [];
+  try {
+    const parsed = JSON.parse(payload) as unknown;
+    return Array.isArray(parsed) ? parsed.filter((item): item is string => typeof item === "string") : [];
+  } catch {
+    return [];
+  }
+}
+
 /**
  * Presentation + action metadata for each built-in feature id, keyed to the
  * ids in src/core/builtin-features.ts. `builtinMatches` looks a feature up here
@@ -1069,6 +1241,34 @@ const BUILTIN_FEATURE_META: Record<string, BuiltinFeatureMeta> = {
     subtitle: "输入“置顶 关键词”选择要置顶的窗口",
     payload: "",
   },
+  "builtin:clipboard": {
+    action: "clipboard-history",
+    title: "剪贴板历史",
+    subtitle: "输入“剪贴板 关键词”搜索复制过的文本、文件和图片",
+    payload: "",
+    iconUrl: CLIPBOARD_ICON_URL,
+  },
+  "builtin:port": {
+    action: "port-search",
+    title: "端口占用查询",
+    subtitle: "输入“端口 8080”查看占用该端口的进程",
+    payload: "",
+    iconUrl: PORT_ICON_URL,
+  },
+  "builtin:ip": {
+    action: "ip-search",
+    title: "本机 IP 信息",
+    subtitle: "内网 IPv4 / IPv6、网卡与 MAC，回车复制",
+    payload: "",
+    iconUrl: IP_ICON_URL,
+  },
+  "builtin:plain-text-paste": {
+    action: "plain-text-paste",
+    title: "粘贴为纯文本",
+    subtitle: "去掉格式后粘贴到调出 Dockwisp 之前的窗口",
+    payload: "",
+    iconUrl: PLAIN_TEXT_ICON_URL,
+  },
   "builtin:translate-window": {
     action: "translate-window",
     title: "翻译",
@@ -1090,6 +1290,12 @@ const BUILTIN_FEATURE_META: Record<string, BuiltinFeatureMeta> = {
     payload: "",
     iconUrl: VIDEO_EDITOR_ICON_URL,
   },
+  ...Object.fromEntries(
+    TOOL_ENTRIES.map((tool) => [
+      `builtin:${tool.id}`,
+      { action: "tool" as const, title: tool.title, subtitle: tool.subtitle, payload: tool.id, iconUrl: toolIconUrl(tool.icon) },
+    ]),
+  ),
 };
 
 function pluginIconUrl(plugin: LoadedPlugin): string | undefined {
@@ -1375,6 +1581,52 @@ async function applyHotkeys(
       // Invalid accelerator string: leave the hotkey unregistered.
     }
   }
+  registeredClipboardHotkey = "";
+  const clipboardHotkey = settings.clipboardEnabled ? settings.clipboardHotkey : "";
+  if (clipboardHotkey) {
+    try {
+      if (globalShortcut.register(clipboardHotkey, () => openClipboardHistory())) {
+        registeredClipboardHotkey = clipboardHotkey;
+      }
+    } catch {
+      // Invalid accelerator string: leave the hotkey unregistered.
+    }
+  }
+  failedBindingHotkeys = [];
+  for (const binding of settings.shortcutBindings) {
+    if (!binding.hotkey) continue;
+    let ok = false;
+    try {
+      ok = globalShortcut.register(binding.hotkey, () => runBoundShortcut(binding));
+    } catch {
+      ok = false;
+    }
+    if (!ok) failedBindingHotkeys.push(binding.hotkey);
+  }
+  // New global hotkeys go last: registerHotkey already unregistered
+  // everything, and a per-result binding may claim the same combination.
+  registeredPlainTextHotkey = "";
+  const plainTextHotkey = settings.plainTextPasteHotkey;
+  if (plainTextHotkey) {
+    try {
+      if (globalShortcut.register(plainTextHotkey, () => pastePlainTextToForeground())) {
+        registeredPlainTextHotkey = plainTextHotkey;
+      }
+    } catch {
+      // Invalid accelerator string: leave the hotkey unregistered.
+    }
+  }
+  registeredSuperPanelHotkey = "";
+  const superPanelHotkey = helperReady ? settings.superPanelHotkey : "";
+  if (superPanelHotkey) {
+    try {
+      if (globalShortcut.register(superPanelHotkey, () => openSuperPanel())) {
+        registeredSuperPanelHotkey = superPanelHotkey;
+      }
+    } catch {
+      // Invalid accelerator string: leave the hotkey unregistered.
+    }
+  }
 }
 
 interface TopmostResult {
@@ -1642,6 +1894,19 @@ void app.whenReady().then(async () => {
   };
   prepareLauncherWindow();
   activateLauncher = focusLauncher;
+  // The window the user was in before summoning the launcher (paste target).
+  let previousForeground: string | null = null;
+  captureForeground = () => {
+    if (!helperReady || !launcher || launcher.isDestroyed()) return;
+    const handle = launcher.getNativeWindowHandle();
+    const own = String(handle.length >= 8 ? handle.readBigUInt64LE(0) : handle.readUInt32LE(0));
+    void helper
+      .getForegroundWindow()
+      .then((window) => {
+        if (window && window.hwnd !== own) previousForeground = window.hwnd;
+      })
+      .catch(() => undefined);
+  };
   // Transparency is fixed when a window is created, and a transparent launcher
   // may never appear over Remote Desktop. Dockwisp often keeps running while
   // the session moves between the console and RDP, so follow the live state
@@ -1701,6 +1966,8 @@ void app.whenReady().then(async () => {
   const translation = new TranslationController(helper, settingsStore);
   const pluginHost = new PluginHost(registry, () => launcher, helper);
   const lastMatches = new Map<string, SearchMatch>();
+  // The port row armed by a first Enter (second Enter on it ends the process).
+  let pendingKill: KillTicket | null = null;
   const currency = new CurrencyRates(app.getPath("userData"));
   const usage = new UsageStore(path.join(app.getPath("userData"), "usage.json"));
 
@@ -1903,20 +2170,293 @@ void app.whenReady().then(async () => {
     describeCustomItems(settingsStore.get().customLaunchItems);
 
   /** Build the pinned home page from stored snapshots, with refreshed icons. */
+  const withIndexedIcon = (item: SearchMatch): SearchMatch => {
+    // Snapshots do not store icons; reuse the indexed app's icon (UWP logos).
+    if (item.kind !== "app" || item.iconPath) return item;
+    const key = item.path.toLowerCase();
+    const indexed = applications.find((entry) => entry.path.toLowerCase() === key);
+    return indexed?.iconPath ? { ...item, iconPath: indexed.iconPath } : item;
+  };
+
+  // Results bound to an alias typed in the search box.
+  const aliasMatches = (query: string): SearchMatch[] =>
+    matchAliases(settingsStore.get().shortcutBindings, query)
+      .map(({ binding, score }) => {
+        const live = pinnedToMatch(binding.target, 0);
+        if (!live) return null;
+        return {
+          ...withIndexedIcon(live),
+          pinned: settingsStore.get().pinnedMatches.some((item) => item.id === live.id),
+          score,
+          subtitle: `别名 ${binding.alias} · ${live.subtitle}`,
+        } as SearchMatch;
+      })
+      .filter((item): item is SearchMatch => item !== null);
+
   const homeMatches = async (): Promise<SearchMatch[]> => {
     const pinned = settingsStore.get().pinnedMatches;
     const live = pinned
       .map((snapshot, index) => pinnedToMatch(snapshot, index))
       .filter((item): item is SearchMatch => item !== null)
-      .map((item) => {
-        // Snapshots do not store icons; reuse the indexed app's icon (UWP logos).
-        if (item.kind !== "app" || item.iconPath) return item;
-        const key = item.path.toLowerCase();
-        const indexed = applications.find((entry) => entry.path.toLowerCase() === key);
-        return indexed?.iconPath ? { ...item, iconPath: indexed.iconPath } : item;
-      });
+      .map(withIndexedIcon);
     rememberMatches(live);
-    return serializeMatches(live);
+    const candidates = await clipboardCandidateMatches();
+    rememberMatches(candidates);
+    return serializeMatches([...candidates, ...live]);
+  };
+
+  // Actions for something copied in the last ~10 s, shown above the home page.
+  // They are suggestions only: nothing is typed into the search box.
+  const clipboardCandidateMatches = async (): Promise<BuiltinMatch[]> => {
+    const content = await clipboardHistory
+      .recentContent(CLIPBOARD_CANDIDATE_WINDOW_MS)
+      .catch(() => null);
+    if (!content) return [];
+    // Async, time-limited existence check: the home page renders on every
+    // summon, and existsSync on an offline share would freeze it.
+    let candidates = clipboardCandidates(content, () => true);
+    if (
+      content.kind === "text" &&
+      candidates[0]?.type === "path-open" &&
+      !(await pathExistsSoon(candidates[0].value))
+    ) {
+      candidates = [];
+    }
+    return candidates.map(
+      (candidate, index) => ({
+        id: `candidate:${candidate.type}`,
+        kind: "builtin" as const,
+        action: "clipboard-candidate" as const,
+        title: candidate.title,
+        subtitle: candidate.subtitle,
+        score: 9_000 - index,
+        payload: JSON.stringify({ type: candidate.type, value: candidate.value }),
+        iconUrl: CLIPBOARD_ICON_URL,
+      }),
+    );
+  };
+
+  const phraseMatches = (query: string): BuiltinMatch[] =>
+    matchQuickPhrases(settingsStore.get().quickPhrases, query)
+      .slice(0, 8)
+      .map(({ phrase, score }) => ({
+        id: `phrase:${phrase.id}`,
+        kind: "builtin" as const,
+        action: "phrase-paste" as const,
+        title: phrase.title || phrase.abbr,
+        subtitle: `快捷短语${phrase.abbr ? ` · ${phrase.abbr}` : ""} · ${phrase.content
+          .replace(/\s+/g, " ")
+          .slice(0, 60)}`,
+        score,
+        payload: phrase.id,
+        iconUrl: PHRASE_ICON_URL,
+      }));
+
+  const pastePhrase = async (phraseId: string): Promise<boolean> => {
+    const phrase = settingsStore.get().quickPhrases.find((item) => item.id === phraseId);
+    if (!phrase) throw new Error("该快捷短语已被删除");
+    const text = expandPhrase(phrase.content, { now: new Date(), clipboard: () => clipboard.readText() });
+    launcher?.hide();
+    const result = await clipboardHistory.pasteText(text, previousForeground);
+    if (!result.ok && Notification.isSupported()) {
+      new Notification({ title: "Dockwisp 快捷短语", body: result.message ?? "粘贴失败" }).show();
+    }
+    return result.ok;
+  };
+
+  const clipboardMatches = (query: string): BuiltinMatch[] => {
+    if (!settingsStore.get().clipboardEnabled) {
+      return [
+        {
+          id: "status:clipboard-disabled",
+          kind: "builtin",
+          action: "info",
+          title: "剪贴板历史已关闭",
+          subtitle: "可在 设置 → 剪贴板历史 中开启",
+          score: 9999,
+          iconUrl: CLIPBOARD_ICON_URL,
+        },
+      ];
+    }
+    const entries = clipboardHistory.search(query, 80);
+    if (entries.length === 0) {
+      return [
+        {
+          id: "status:clipboard-empty",
+          kind: "builtin",
+          action: "info",
+          title: query ? "没有匹配的剪贴板记录" : "剪贴板历史为空",
+          subtitle: query ? "换个关键词试试" : "复制文本、文件或图片后会出现在这里",
+          score: 9999,
+          iconUrl: CLIPBOARD_ICON_URL,
+        },
+      ];
+    }
+    const now = Date.now();
+    return entries.map((entry, index) => {
+      const when = relativeTime(entry.copiedAt, now);
+      const detail =
+        entry.kind === "files"
+          ? `${entry.files?.length ?? 0} 个文件 · ${entry.files?.[0] ?? ""}`
+          : entry.kind === "image"
+            ? "图片"
+            : `${(entry.text ?? "").length} 字`;
+      return {
+        id: `clipboard:${entry.id}`,
+        kind: "builtin" as const,
+        action: "clipboard-paste" as const,
+        title: clipboardPreview(entry) || "（空白文本）",
+        subtitle: `${when} · ${detail} · 回车粘贴`,
+        score: 5_000 - index,
+        payload: entry.id,
+        iconUrl:
+          entry.kind === "image"
+            ? entry.thumbnail ?? CLIPBOARD_ICON_URL
+            : entry.kind === "files"
+              ? FILES_ICON_URL
+              : CLIPBOARD_ICON_URL,
+      };
+    });
+  };
+
+  /**
+   * "端口 8080" / "port 8080": list the processes holding that port. netstat
+   * and the PID lookup run asynchronously (cached for a second or two, so
+   * typing does not spawn a process per keystroke). Ending a process is a
+   * two-step Enter, confirmed by `killConfirmStep` in runMatch.
+   */
+  const portMatches = async (text: string): Promise<BuiltinMatch[] | null> => {
+    const parsed = parsePortQuery(text);
+    if (!parsed) return null;
+    if (parsed.error) {
+      return [
+        {
+          id: "status:port-invalid",
+          kind: "builtin",
+          action: "info",
+          title: "端口号无效",
+          subtitle: parsed.error,
+          score: 9_999,
+          iconUrl: PORT_ICON_URL,
+        },
+      ];
+    }
+    if (parsed.port === null) {
+      // Bare "端口" / "port" keeps normal matching, so the feature entry itself
+      // stays visible; once the mode switch adds the trailing space, explain
+      // what to type next.
+      if (!/\s$/.test(text)) return null;
+      return [
+        {
+          id: "status:port-hint",
+          kind: "builtin",
+          action: "info",
+          title: "输入端口号查看占用",
+          subtitle: "例如“端口 8080”或“端口 3000”",
+          score: 9_999,
+          iconUrl: PORT_ICON_URL,
+        },
+      ];
+    }
+    const port = parsed.port;
+    const lookup = await lookupPort(port);
+    if (lookup.error) {
+      return [
+        {
+          id: "status:port-error",
+          kind: "builtin",
+          action: "info",
+          title: "无法读取端口占用",
+          subtitle: lookup.error,
+          score: 9_999,
+          iconUrl: PORT_ICON_URL,
+        },
+      ];
+    }
+    if (lookup.groups.length === 0) {
+      return [
+        {
+          id: "status:port-free",
+          kind: "builtin",
+          action: "info",
+          title: `端口 ${port} 当前没有被占用`,
+          subtitle: "没有进程在监听这个端口",
+          score: 9_999,
+          iconUrl: PORT_ICON_URL,
+        },
+      ];
+    }
+    let score = 6_000;
+    return lookup.groups.map((group) => {
+      const row = describePortGroup(group, port);
+      const match: BuiltinMatch = {
+        id: `port:${port}:${group.protocol}:${group.pid}:${group.state}`,
+        kind: "builtin",
+        action: "port-kill",
+        title: row.title,
+        subtitle: row.subtitle,
+        score,
+        payload: JSON.stringify({
+          pid: group.pid,
+          port,
+          protocol: group.protocol,
+          process: group.process,
+          blocked: row.blocked,
+        }),
+        iconUrl: PORT_ICON_URL,
+      };
+      score -= 1;
+      return match;
+    });
+  };
+
+  /**
+   * "ip": local IPv4/IPv6 with adapter names and MACs, one row per address
+   * (Enter copies it). The public address is never fetched here; a separate
+   * "查询外网 IP" row does it on request.
+   */
+  const ipMatches = async (text: string): Promise<BuiltinMatch[] | null> => {
+    const mode = parseIpQuery(text);
+    if (mode === null) return null;
+    const publicRow = (score: number): BuiltinMatch => ({
+      id: "ip:public",
+      kind: "builtin",
+      action: "ip-public",
+      title: "查询外网 IP",
+      subtitle: "联网查询出口 IP，只在选中时才发起请求",
+      score,
+      iconUrl: IP_ICON_URL,
+    });
+    // "外网ip" asks for the public address directly, but still only fetches it
+    // after the row is chosen.
+    if (mode === "public") return [publicRow(6_000)];
+    const lookup = await lookupAdapters();
+    const rows: BuiltinMatch[] = buildIpRows(lookup.adapters).map((row, index) => ({
+      id: row.id,
+      kind: "builtin" as const,
+      action: "copy" as const,
+      title: row.title,
+      subtitle: row.subtitle,
+      score: 6_000 - index,
+      payload: row.copy ?? "",
+      iconUrl: IP_ICON_URL,
+    }));
+    rows.push(publicRow(1_000));
+    if (lookup.error && rows.length === 1) {
+      return [
+        {
+          id: "status:ip-error",
+          kind: "builtin",
+          action: "info",
+          title: "读取网卡信息失败",
+          subtitle: lookup.error,
+          score: 9_999,
+          iconUrl: IP_ICON_URL,
+        },
+        ...rows,
+      ];
+    }
+    return rows;
   };
 
   const rankFileMatches = (paths: string[], query: string): FileMatch[] =>
@@ -2130,6 +2670,217 @@ void app.whenReady().then(async () => {
   const convertController = new ConvertController(settingsStore);
   const translateWindow = new TranslateWindowController(settingsStore);
   const lanTransfer = new LanTransferController(settingsStore);
+  const tools = new ToolsController(settingsStore, screenshotController);
+  const openTool = (id: string, text = ""): boolean => {
+    switch (id) {
+      case "color-picker":
+        tools.openColorPicker();
+        return true;
+      case "ruler":
+        tools.openRuler();
+        return true;
+      case "qrcode":
+        tools.openQrCode(text);
+        return true;
+      case "regex":
+        tools.openDevTools("regex", text);
+        return true;
+      case "json":
+        tools.openDevTools("json", text);
+        return true;
+      case "notes":
+        void tools.openNotes();
+        return true;
+      case "env":
+        tools.openEnvEditor();
+        return true;
+      case "rename":
+        tools.openBatchRename();
+        return true;
+      case "hash":
+        tools.openFileTools("hash", parseFileList(text));
+        return true;
+      case "image-compress":
+        tools.openFileTools("image", parseFileList(text));
+        return true;
+      default:
+        return false;
+    }
+  };
+  openQrCode = (text) => tools.openQrCode(text);
+  if (!smokeTest && !ocrSmokeTestPath) void tools.restorePinnedNotes();
+  const clipboardHistory = new ClipboardHistory(
+    helper,
+    path.join(app.getPath("userData"), "clipboard"),
+    () => settingsStore.get().clipboardEnabled,
+  );
+  if (helperReady && !smokeTest && !ocrSmokeTestPath) void clipboardHistory.start();
+  openClipboardHistory = () => {
+    if (!launcher || launcher.isDestroyed()) return;
+    summonLauncher();
+    launcher.webContents.send("launcher:set-query", "剪贴板 ");
+  };
+
+  /**
+   * "粘贴为纯文本": clean the clipboard to plain text and paste it into the
+   * window the user was in. The clipboard write is retried because remote
+   * control tools (Sunlogin) sometimes hold it open.
+   */
+  const pastePlainText = async (): Promise<{ ok: boolean; message?: string }> => {
+    const content = {
+      text: clipboard.readText(),
+      html: clipboard.availableFormats().some((format) => format === "text/html")
+        ? clipboard.readHTML()
+        : null,
+    };
+    const text = plainTextFromClipboard(content);
+    if (isBlankPlainText(text)) {
+      return { ok: false, message: "剪贴板里没有可粘贴的文本" };
+    }
+    // Hide only once there is something to paste, so a blank clipboard can be
+    // explained in the launcher itself.
+    launcher?.hide();
+    const result = await clipboardHistory.pasteText(text, previousForeground).catch((error) => ({
+      ok: false,
+      message: error instanceof Error ? error.message : String(error),
+    }));
+    if (!result.ok && Notification.isSupported()) {
+      new Notification({ title: "Dockwisp 粘贴为纯文本", body: result.message ?? "粘贴失败" }).show();
+    }
+    return result;
+  };
+  pastePlainTextToForeground = () => {
+    void (async () => {
+      // A global hotkey fires over the user's current window; the paste goes
+      // back there, so remember it before anything steals focus.
+      if (helperReady) {
+        const window = await helper.getForegroundWindow().catch(() => null);
+        if (window) previousForeground = window.hwnd;
+      }
+      await pastePlainText();
+    })().catch((error: unknown) => {
+      if (Notification.isSupported()) {
+        new Notification({
+          title: "Dockwisp 粘贴为纯文本",
+          body: error instanceof Error ? error.message : String(error),
+        }).show();
+      }
+    });
+  };
+  // Builtins that only switch the launcher into a search mode.
+  const superPanel = new SuperPanelController(
+    helper,
+    settingsStore,
+    async (action, { point }) => {
+      const files = action.files ?? [];
+      switch (action.type) {
+        case "calc":
+        case "json-format":
+        case "copy-plain":
+        case "url-encode":
+        case "url-decode":
+        case "copy":
+        case "copy-path": {
+          const written = await clipboardHistory.writeText(action.value);
+          return written.ok ? { ok: true } : written;
+        }
+        case "translate":
+          void translation.translateManual(action.value, point);
+          return { ok: true };
+        case "qrcode":
+          tools.openQrCode(action.value);
+          return { ok: true };
+        case "web-search":
+        case "open-url":
+          if (!/^https?:\/\//i.test(action.value)) return { ok: false, message: "只能打开 http/https 链接" };
+          await shell.openExternal(action.value);
+          return { ok: true };
+        case "open-file": {
+          for (const file of files.slice(0, 20)) {
+            const error = await shell.openPath(file);
+            if (error) return { ok: false, message: `无法打开：${error}` };
+          }
+          return { ok: true };
+        }
+        case "reveal":
+          shell.showItemInFolder(action.value);
+          return { ok: true };
+        case "hash":
+          tools.openFileTools("hash", files);
+          return { ok: true };
+        case "image-compress":
+          tools.openFileTools("image", files);
+          return { ok: true };
+        case "convert":
+          convertController.open(files);
+          return { ok: true };
+        default:
+          return { ok: false, message: "未知动作" };
+      }
+    },
+    (window) => {
+      const handle = window.getNativeWindowHandle();
+      const nativeHandle = handle.length >= 8 ? handle.readBigUInt64LE(0) : BigInt(handle.readUInt32LE(0));
+      void helper.focusWindow(nativeHandle).catch(() => undefined);
+    },
+  );
+  openSuperPanel = () => {
+    void superPanel.summon().catch((error: unknown) => {
+      diagLog("superpanel", `summon failed: ${error instanceof Error ? error.message : String(error)}`);
+    });
+  };
+  // Long right-press: the native hook reports it only while the setting is on.
+  helper.on("rclick", () => openSuperPanel());
+  applyRightLongPress = (settings) => {
+    if (!helperReady) return;
+    void helper
+      .setRightLongPress(rightLongPressThreshold(settings.rightLongPressSuperPanel))
+      .catch((error: unknown) => {
+        diagLog("superpanel", `right long-press setup failed: ${error instanceof Error ? error.message : String(error)}`);
+      });
+  };
+  applyRightLongPress(settingsStore.get());
+  // Builtins that only switch the launcher into a search mode.
+  const LAUNCHER_MODE_QUERIES: Partial<Record<BuiltinMatch["action"], string>> = {
+    "file-search": "文件 ",
+    "window-search": "窗口 ",
+    "topmost-search": "置顶 ",
+    "clipboard-history": "剪贴板 ",
+    "port-search": "端口 ",
+    "ip-search": "ip",
+  };
+  runBoundShortcut = (binding) => {
+    const match = pinnedToMatch(binding.target, 0);
+    if (!match) {
+      if (Notification.isSupported()) {
+        new Notification({ title: "Dockwisp 快捷键", body: `「${binding.target.title}」已不存在` }).show();
+      }
+      return;
+    }
+    if (match.kind === "builtin" && LAUNCHER_MODE_QUERIES[match.action] !== undefined) {
+      summonLauncher();
+      launcher?.webContents.send(
+        "launcher:set-query",
+        LAUNCHER_MODE_QUERIES[match.action] + (match.payload ?? ""),
+      );
+      return;
+    }
+    void (async () => {
+      // A hotkey fires over the user's current window; pastes go back there.
+      if (helperReady) {
+        const window = await helper.getForegroundWindow().catch(() => null);
+        if (window) previousForeground = window.hwnd;
+      }
+      await runMatch(match);
+    })().catch((error: unknown) => {
+      if (Notification.isSupported()) {
+        new Notification({
+          title: "Dockwisp 快捷键",
+          body: error instanceof Error ? error.message : String(error),
+        }).show();
+      }
+    });
+  };
   const convertedOutputs = new Set<string>();
   registerUpdater({
     getWindow: () => launcher,
@@ -2153,6 +2904,7 @@ void app.whenReady().then(async () => {
     else if (id === "builtin:translate-window") translateWindow.open();
     else if (id === "builtin:lan-transfer") lanTransfer.open();
     else if (id === "builtin:video-editor") videoEditor.open();
+    else if (typeof id === "string" && id.startsWith("builtin:")) openTool(id.slice(8));
   });
   const previewController = new PreviewController(settingsStore, () => {
     // Closing a preview returns to the existing file results instead of
@@ -2240,12 +2992,50 @@ void app.whenReady().then(async () => {
         builtin: true,
         iconUrl: VIDEO_EDITOR_ICON_URL,
       },
+      {
+        id: "builtin:port",
+        name: "端口占用查询",
+        description: "输入“端口 8080”列出占用进程，二次确认后结束",
+        version: "内置",
+        featureCount: 1,
+        builtin: true,
+        iconUrl: PORT_ICON_URL,
+      },
+      {
+        id: "builtin:ip",
+        name: "本机 IP 信息",
+        description: "内网 IPv4 / IPv6、网卡名称与 MAC，外网 IP 按需查询",
+        version: "内置",
+        featureCount: 1,
+        builtin: true,
+        iconUrl: IP_ICON_URL,
+      },
+      {
+        id: "builtin:plain-text-paste",
+        name: "粘贴为纯文本",
+        description: "去掉格式后粘贴到当前窗口，可设置全局快捷键",
+        version: "内置",
+        featureCount: 1,
+        builtin: true,
+        iconUrl: PLAIN_TEXT_ICON_URL,
+      },
+      ...TOOL_ENTRIES.map((tool) => ({
+        id: `builtin:${tool.id}`,
+        name: tool.title,
+        description: tool.subtitle,
+        version: "内置",
+        featureCount: 1,
+        builtin: true,
+        iconUrl: toolIconUrl(tool.icon),
+      })),
       ...installed,
     ];
   });
 
   ipcMain.handle("launcher:search", async (_event, rawInput: unknown) => {
     const searchStarted = Date.now();
+    // A new result set invalidates any half-confirmed "end process" row.
+    pendingKill = null;
     await systemIconsReady;
     const iconsWaitMs = Date.now() - searchStarted;
     const input = normalizeInput(rawInput);
@@ -2339,12 +3129,31 @@ void app.whenReady().then(async () => {
         rememberMatches(matches);
         return serializeMatches(matches);
       }
+      // Clipboard history mode: "剪贴板 " / "clip " followed by an optional filter.
+      const clipboardMode = input.data.match(/^(?:剪贴板|clip)\s+(.*)$/i);
+      if (clipboardMode) {
+        const matches = clipboardMatches(clipboardMode[1].trim());
+        rememberMatches(matches);
+        return matches;
+      }
       // Topmost mode: "置顶 " / "top " picks a window to pin always-on-top.
       const topmostMode = input.data.match(/^(?:置顶|top)\s+(.*)$/i);
       if (topmostMode) {
         const matches = await searchWindows(topmostMode[1].trim(), "topmost");
         rememberMatches(matches);
         return serializeMatches(matches);
+      }
+      // Port mode: "端口 8080" / "port 8080" lists the processes holding it.
+      const portRows = await portMatches(input.data);
+      if (portRows) {
+        rememberMatches(portRows);
+        return serializeMatches(portRows);
+      }
+      // IP mode: "ip" / "本机ip" lists local addresses (public IP on request).
+      const ipRows = await ipMatches(input.data);
+      if (ipRows) {
+        rememberMatches(ipRows);
+        return serializeMatches(ipRows);
       }
       // Empty query: show only the pinned home page.
       if (!input.data.trim()) {
@@ -2416,6 +3225,31 @@ void app.whenReady().then(async () => {
         });
       }
       const videoFile = input.data.find((file) => file.isFile && isVideoFile(file.path));
+      if (sendable.length > 0) {
+        matches.push({
+          id: "builtin:hash",
+          kind: "builtin",
+          action: "tool",
+          title: sendable.length === 1 ? "计算哈希（MD5 / SHA1 / SHA256）" : `计算 ${sendable.length} 个文件的哈希`,
+          subtitle: "文件哈希校验 · 粘贴校验值自动比对",
+          score: 1_050,
+          payload: `hash|${JSON.stringify(sendable)}`,
+          iconUrl: toolIconUrl('<path d="M10 3 8 21M16 3l-2 18M4 8.5h16M3.5 15.5h16"/>'),
+        });
+        const images = sendable.filter(isProcessableImage);
+        if (images.length > 0) {
+          matches.push({
+            id: "builtin:image-compress",
+            kind: "builtin",
+            action: "tool",
+            title: images.length === 1 ? "压缩 / 缩放图片" : `压缩 / 缩放 ${images.length} 张图片`,
+            subtitle: "JPG / PNG / WebP / AVIF，原图不动，结果存到旁边",
+            score: 1_240,
+            payload: `image-compress|${JSON.stringify(images)}`,
+            iconUrl: toolIconUrl('<rect x="3" y="3" width="18" height="18" rx="2"/><circle cx="9" cy="9" r="2"/><path d="m21 15-5-5L5 21"/>'),
+          });
+        }
+      }
       if (videoFile) {
         matches.push({
           id: "builtin:video-editor",
@@ -2455,6 +3289,22 @@ void app.whenReady().then(async () => {
     const tools = await toolMatches(input, currency);
     stage("tools");
     const builtins = builtinMatches(input);
+    if (input.type === "text") builtins.push(...phraseMatches(input.data));
+    if (input.type === "text") {
+      const web = matchWebShortcut(settingsStore.get().webShortcuts, input.data);
+      if (web) {
+        builtins.push({
+          id: `web:${web.shortcut.id}`,
+          kind: "builtin",
+          action: "web-open",
+          title: web.terms ? `在${web.shortcut.title}搜索「${web.terms}」` : `打开${web.shortcut.title}`,
+          subtitle: `网页快开 · ${web.url}`,
+          score: 1_800,
+          payload: web.url,
+          iconUrl: WEB_ICON_URL,
+        });
+      }
+    }
     stage("builtins");
     // A built-in system command (for example 资源监视器) supersedes an indexed
     // Start Menu app of the same name or a known alias (文件资源管理器 for
@@ -2483,8 +3333,15 @@ void app.whenReady().then(async () => {
       }
       visibleApps.push(match);
     }
+    const aliasHits = input.type === "text" ? aliasMatches(input.data) : [];
+    const aliasIds = new Set(aliasHits.map((match) => match.id));
     const merged = mergeMatches(
-      [tools, builtins, pluginMatches, visibleApps],
+      [
+        aliasHits,
+        ...[tools, builtins, pluginMatches, visibleApps].map((group) =>
+          (group as SearchMatch[]).filter((match) => !aliasIds.has(match.id)),
+        ),
+      ],
       36,
     );
     // Uniformly flag any pinned id and apply a modest boost. Apps already carry
@@ -2519,10 +3376,19 @@ void app.whenReady().then(async () => {
   ipcMain.handle("launcher:execute", async (_event, id: string) => {
     const match = lastMatches.get(id);
     if (!match) throw new Error("搜索结果已过期，请重试");
+    return runMatch(match);
+  });
+
+  // Runs a result from the launcher or from a bound global hotkey (in which
+  // case the launcher is not visible and the return value is only logged).
+  async function runMatch(match: SearchMatch): Promise<unknown> {
     // Record usage before acting, except for non-actionable status results.
     const nonActionable =
       match.kind === "builtin" &&
-      (match.action === "info" || match.action === "file-indexing");
+      (match.action === "info" ||
+        match.action === "file-indexing" ||
+        match.action === "clipboard-paste" ||
+        match.action === "clipboard-candidate");
     if (!nonActionable) {
       usage.record(match.id);
     }
@@ -2548,7 +3414,16 @@ void app.whenReady().then(async () => {
         return true;
       }
       if (match.action === "copy") {
-        clipboard.writeText(match.payload ?? "");
+        // Same retrying write as the clipboard history: remote control tools
+        // (Sunlogin) can hold the clipboard open for a moment, and a plain
+        // writeText would lose the address silently.
+        const written = await clipboardHistory.writeText(match.payload ?? "");
+        if (!written.ok) {
+          if (Notification.isSupported()) {
+            new Notification({ title: "Dockwisp 复制", body: written.message ?? "复制失败" }).show();
+          }
+          return { ok: false, message: written.message };
+        }
         launcher?.hide();
         return true;
       }
@@ -2560,6 +3435,115 @@ void app.whenReady().then(async () => {
       }
       if (match.action === "topmost-search") {
         return { action: "topmost-search", query: "" };
+      }
+      if (match.action === "clipboard-history") {
+        return { action: "clipboard-history", query: "" };
+      }
+      if (match.action === "clipboard-paste") {
+        launcher?.hide();
+        const result = await clipboardHistory.paste(match.payload ?? "", previousForeground);
+        if (!result.ok && Notification.isSupported()) {
+          new Notification({ title: "Dockwisp 剪贴板", body: result.message ?? "粘贴失败" }).show();
+        }
+        return { ok: result.ok, hide: true };
+      }
+      if (match.action === "clipboard-candidate") {
+        let parsed: { type?: ClipboardCandidateType; value?: string } = {};
+        try {
+          parsed = JSON.parse(match.payload ?? "{}");
+        } catch {
+          // Malformed payload: treated as unknown below.
+        }
+        const value = String(parsed.value ?? "");
+        if (parsed.type === "json-format") {
+          const written = await clipboardHistory.writeText(value);
+          if (!written.ok) return { ok: false, message: written.message ?? "复制失败" };
+          launcher?.hide();
+          return { ok: true, message: "已复制格式化后的 JSON" };
+        }
+        if (parsed.type === "url-open") {
+          if (!/^https?:\/\//i.test(value)) throw new Error("只能打开 http/https 链接");
+          await shell.openExternal(value);
+          launcher?.hide();
+          return true;
+        }
+        if (parsed.type === "url-qr") {
+          launcher?.hide();
+          openQrCode(value);
+          return true;
+        }
+        if (parsed.type === "path-open") {
+          const error = await shell.openPath(value);
+          if (error) throw new Error(`无法打开：${error}`);
+          launcher?.hide();
+          return true;
+        }
+        if (parsed.type === "path-reveal") {
+          shell.showItemInFolder(value);
+          launcher?.hide();
+          return true;
+        }
+        throw new Error("未知的剪贴板操作");
+      }
+      if (match.action === "plain-text-paste") {
+        const result = await pastePlainText();
+        return { ...result, hide: result.ok };
+      }
+      if (match.action === "port-kill") {
+        // Two Enters on the same row: the first arms, the second ends it. The
+        // state lives here so typing elsewhere cannot leave a kill armed.
+        let payload: { pid?: number; port?: number; process?: string; blocked?: string } = {};
+        try {
+          payload = JSON.parse(match.payload ?? "{}");
+        } catch {
+          // Malformed payload: nothing to kill.
+        }
+        const pid = Number(payload.pid);
+        if (!Number.isInteger(pid) || pid <= 0) {
+          return { action: "port-kill", ok: false, message: "无效的进程 PID" };
+        }
+        const port = Number(payload.port) || 0;
+        const step = killConfirmStep(
+          pendingKill,
+          { key: match.id, pid, process: String(payload.process ?? payload.blocked ?? "") },
+          Date.now(),
+        );
+        if (step.step === "blocked") {
+          pendingKill = null;
+          return { action: "port-kill", ok: false, message: step.reason };
+        }
+        if (step.step === "armed") {
+          pendingKill = step.ticket;
+          return {
+            action: "port-kill",
+            ok: true,
+            armed: true,
+            pid,
+            message: `再按一次 Enter 结束 ${payload.process || `PID ${pid}`}（端口 ${port}）`,
+          };
+        }
+        pendingKill = null;
+        const result = await killPortProcess(pid);
+        return { action: "port-kill", ok: result.ok, message: result.message, port };
+      }
+      if (match.action === "ip-public") {
+        const result = await lookupPublicIp();
+        if (!result.ip) return { ok: false, message: result.error };
+        const written = await clipboardHistory.writeText(result.ip);
+        if (!written.ok) return { ok: false, message: written.message ?? "复制失败" };
+        // Keep the launcher open so the address stays visible.
+        return { ok: true, message: `外网 IP ${result.ip} 已复制` };
+      }
+      if (match.action === "phrase-paste") {
+        await pastePhrase(match.payload ?? "");
+        return { hide: true };
+      }
+      if (match.action === "web-open") {
+        const url = match.payload ?? "";
+        if (!/^https?:\/\//i.test(url)) throw new Error("只能打开 http/https 链接");
+        await shell.openExternal(url);
+        launcher?.hide();
+        return true;
       }
       if (match.action === "screenshot") {
         launcher?.hide();
@@ -2579,6 +3563,14 @@ void app.whenReady().then(async () => {
       if (match.action === "diff") {
         launcher?.hide();
         diffController.open();
+        return { ok: true, hide: true };
+      }
+      if (match.action === "tool") {
+        launcher?.hide();
+        const raw = match.payload ?? "";
+        const bar = raw.indexOf("|");
+        const opened = bar > 0 ? openTool(raw.slice(0, bar), raw.slice(bar + 1)) : openTool(raw);
+        if (!opened) return { ok: false, message: "未知工具" };
         return { ok: true, hide: true };
       }
       if (match.action === "convert-to") {
@@ -2675,12 +3667,9 @@ void app.whenReady().then(async () => {
         await runSystemCommand(match.payload ?? "");
         return true;
       }
-      if (match.action === "settings") {
-        launcher?.webContents.send("launcher:open-settings", "settings");
-        return true;
-      }
-      if (match.action === "plugins") {
-        launcher?.webContents.send("launcher:open-settings", "plugins");
+      if (match.action === "settings" || match.action === "plugins") {
+        if (launcher && !launcher.isVisible()) summonLauncher();
+        launcher?.webContents.send("launcher:open-settings", match.action);
         return true;
       }
       if (match.action === "translate-window") {
@@ -2702,7 +3691,7 @@ void app.whenReady().then(async () => {
     );
     launcher?.hide();
     return true;
-  });
+  }
 
   // Resolve a .lnk to its target so reveal/copy/run-as-admin act on the real
   // file; non-shortcuts (and unreadable shortcuts) use the path as-is.
@@ -2728,9 +3717,28 @@ void app.whenReady().then(async () => {
         | "copy-name"
         | "run-as-admin"
         | "preview"
-        | "toggle-topmost",
-    ): Promise<{ ok: boolean; message?: string; hide?: boolean; removed?: string }> => {
+        | "toggle-topmost"
+        | "clipboard-copy"
+        | "clipboard-delete"
+        | "clipboard-clear",
+    ): Promise<{ ok: boolean; message?: string; hide?: boolean; removed?: string; refresh?: boolean }> => {
       const match = lastMatches.get(id);
+      if (match && match.kind === "builtin" && match.action === "clipboard-paste") {
+        const entryId = match.payload ?? "";
+        if (action === "clipboard-copy") {
+          const result = await clipboardHistory.copy(entryId);
+          return result.ok ? { ok: true, message: "已复制到剪贴板" } : result;
+        }
+        if (action === "clipboard-delete") {
+          await clipboardHistory.remove(entryId);
+          return { ok: true, removed: match.id, message: "已删除" };
+        }
+        if (action === "clipboard-clear") {
+          if (!(await confirmClearClipboard())) return { ok: false };
+          return { ok: true, refresh: true, message: "剪贴板历史已清空" };
+        }
+        return { ok: false, message: "未知操作" };
+      }
       // Window rows (window switch / topmost mode) only support toggling topmost.
       if (
         match &&
@@ -2947,6 +3955,43 @@ void app.whenReady().then(async () => {
   });
 
   ipcMain.on("launcher:hide", () => launcher?.hide());
+  // Alias / global hotkey for a search result (context menu) or edits from the
+  // settings list. An empty alias and hotkey removes the binding.
+  ipcMain.handle("launcher:set-binding", async (_event, rawId: unknown, rawAlias: unknown, rawHotkey: unknown) => {
+    const id = typeof rawId === "string" ? rawId : "";
+    const alias = typeof rawAlias === "string" ? rawAlias.trim() : "";
+    const hotkey = typeof rawHotkey === "string" ? rawHotkey.trim() : "";
+    const current = settingsStore.get();
+    const existing = current.shortcutBindings.find((binding) => binding.id === id);
+    const live = lastMatches.get(id);
+    const target = live ? toPinnedSnapshot(live) : existing?.target;
+    if (!target) return { ok: false, message: "搜索结果已过期，请重新搜索" };
+    if (alias || hotkey) {
+      const problem = bindingConflict(current.shortcutBindings, { id, alias, hotkey }, [
+        { hotkey: current.hotkey, label: "呼出 Dockwisp" },
+        { hotkey: current.screenshotHotkey, label: "截图" },
+        { hotkey: current.topmostHotkey, label: "窗口置顶" },
+        { hotkey: current.clipboardEnabled ? current.clipboardHotkey : "", label: "剪贴板历史" },
+        { hotkey: current.plainTextPasteHotkey, label: "粘贴为纯文本" },
+        { hotkey: current.superPanelHotkey, label: "超级面板" },
+      ]);
+      if (problem) return { ok: false, message: problem };
+    }
+    const next = settingsStore.update({
+      shortcutBindings: upsertBinding(current.shortcutBindings, { id, alias, hotkey, target }),
+    });
+    await applyHotkeys(next, helper, helperReady);
+    const failed = hotkey && failedBindingHotkeys.includes(hotkey);
+    return {
+      ok: true,
+      bindings: next.shortcutBindings,
+      message: failed
+        ? `已保存，但快捷键 ${hotkey} 注册失败（可能被其他程序占用）`
+        : alias || hotkey
+          ? "已保存别名/快捷键"
+          : "已移除别名/快捷键",
+    };
+  });
   // Files copied in Explorer land on the clipboard as CF_HDROP. Electron cannot
   // read that list through the normal clipboard API, and — crucially —
   // clipboard.availableFormats() does NOT report "FileNameW"/"text/uri-list"
@@ -3011,30 +4056,87 @@ void app.whenReady().then(async () => {
     }
     return { ok: true };
   });
-  ipcMain.handle("settings:get", () => ({
-    ...settingsStore.get(),
+  ipcMain.handle("settings:get", () => ({    ...settingsStore.get(),
     appVersion: app.getVersion(),
     registeredHotkey,
     registeredScreenshotHotkey,
     registeredTopmostHotkey,
+    registeredClipboardHotkey,
+    registeredPlainTextHotkey,
+    registeredSuperPanelHotkey,
+    failedBindingHotkeys,
     pluginErrors: registry.getErrors(),
     inputHelperReady: helperReady,
     translationDiagnostics: translation.getDiagnostics(),
   }));
-  ipcMain.handle("settings:update", async (_event, patch: Partial<AppSettings>) => {
+  ipcMain.handle("settings:update", async (_event, rawPatch: Partial<AppSettings> & { resetWebShortcuts?: boolean }) => {
     const previous = settingsStore.get();
-    const next = settingsStore.update(patch ?? {});
+    const { resetWebShortcuts, ...patch } = rawPatch ?? {};
+    if (resetWebShortcuts) patch.webShortcuts = DEFAULT_WEB_SHORTCUTS.map((item) => ({ ...item }));
+    // Refuse a hotkey that another global hotkey already uses; nothing is saved.
+    const previousSlots = appHotkeySlots(previous);
+    const draftSlots = appHotkeySlots({ ...previous, ...patch });
+    const hotkeyConflict = hotkeyConflictMessage(draftSlots, changedHotkeySlots(previousSlots, draftSlots));
+    if (hotkeyConflict) {
+      return {
+        ...previous,
+        registeredHotkey,
+        registeredScreenshotHotkey,
+        registeredTopmostHotkey,
+        registeredClipboardHotkey,
+        registeredPlainTextHotkey,
+        registeredSuperPanelHotkey,
+        failedBindingHotkeys,
+        hotkeyConflict,
+      };
+    }
+    const next = settingsStore.update(patch);
     if (
       previous.hotkey !== next.hotkey ||
       previous.screenshotHotkey !== next.screenshotHotkey ||
-      previous.topmostHotkey !== next.topmostHotkey
+      previous.topmostHotkey !== next.topmostHotkey ||
+      previous.clipboardHotkey !== next.clipboardHotkey ||
+      previous.clipboardEnabled !== next.clipboardEnabled ||
+      previous.plainTextPasteHotkey !== next.plainTextPasteHotkey ||
+      previous.superPanelHotkey !== next.superPanelHotkey ||
+      JSON.stringify(previous.shortcutBindings) !== JSON.stringify(next.shortcutBindings)
     ) {
       await applyHotkeys(next, helper, helperReady);
     }
     if (previous.launchAtLogin !== next.launchAtLogin) applyLoginSetting(next);
-    if (previous.theme !== next.theme) videoEditor.sendTheme();
-    return { ...next, registeredHotkey, registeredScreenshotHotkey, registeredTopmostHotkey };
+    if (previous.rightLongPressSuperPanel !== next.rightLongPressSuperPanel) applyRightLongPress(next);
+    if (previous.theme !== next.theme) {
+      videoEditor.sendTheme();
+      broadcastToolTheme();
+    }
+    return {
+      ...next,
+      registeredHotkey,
+      registeredScreenshotHotkey,
+      registeredTopmostHotkey,
+      registeredClipboardHotkey,
+      registeredPlainTextHotkey,
+      registeredSuperPanelHotkey,
+      failedBindingHotkeys,
+    };
   });
+  const confirmClearClipboard = async (): Promise<boolean> => {
+    const choice = await withLauncherDialog(() =>
+      dialog.showMessageBox(launcher!, {
+        type: "warning",
+        title: "清空剪贴板历史",
+        message: "确定清空全部剪贴板历史吗？",
+        detail: "已保存的文本、文件路径和图片记录都会被删除，无法恢复。",
+        buttons: ["清空", "取消"],
+        defaultId: 1,
+        cancelId: 1,
+      }),
+    );
+    if (choice.response !== 0) return false;
+    await clipboardHistory.clear();
+    return true;
+  };
+  ipcMain.handle("clipboard:clear", () => confirmClearClipboard());
   ipcMain.handle("settings:pick-ffmpeg-path", async () => {
     const result = await withLauncherDialog(() => dialog.showOpenDialog(launcher!, {
       title: "选择 ffmpeg.exe",
@@ -3221,6 +4323,8 @@ void app.whenReady().then(async () => {
     usage.flush();
     videoEditor.preserveRecordingOnQuit();
     helper.stop();
+    clipboardHistory.flushSync();
+    tools.flushSync();
     void lanTransfer.dispose();
     globalShortcut.unregisterAll();
   });

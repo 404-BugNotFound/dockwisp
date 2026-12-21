@@ -1,0 +1,22 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="light">
+  <head>
+    <meta charset="UTF-8" />
+    <meta http-equiv="Content-Security-Policy" content="default-src 'self'; img-src 'self' data:; style-src 'self'; script-src 'self'" />
+    <title>超级面板</title>
+    <link rel="stylesheet" href="tool.css" />
+    <link rel="stylesheet" href="superpanel.css" />
+    <script src="common.js" defer></script>
+    <script src="superpanel.js" defer></script>
+  </head>
+  <body class="superpanel" data-esc-close="false">
+    <header class="sp-head">
+      <span id="label" class="sp-label">超级面板</span>
+      <span id="preview" class="sp-preview"></span>
+    </header>
+    <ul id="list" class="sp-list" role="listbox" aria-label="可用动作"></ul>
+    <footer class="sp-foot">
+      <span id="status">↑↓ 选择 · Enter 执行 · Esc 关闭</span>
+    </footer>
+  </body>
+</html>

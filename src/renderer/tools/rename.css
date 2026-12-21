@@ -1,0 +1,19 @@
+.rules { width: 320px; flex: 0 0 auto; overflow: auto; }
+.rules .card-title { margin-top: 4px; }
+.num { width: 64px; }
+.drop-target.over { outline: 2px dashed var(--accent); outline-offset: -4px; }
+td.idx, th.idx { width: 36px; color: var(--muted); }
+td.state, th.state { width: 150px; }
+td.ops, th.ops { width: 34px; }
+td.name { font-family: var(--mono); word-break: break-all; }
+td.name.changed { color: var(--ok); font-weight: 600; }
+td.name.problem { color: var(--bad); }
+.remove-row {
+  border: 0;
+  background: transparent;
+  color: var(--muted);
+  cursor: pointer;
+  font-size: 14px;
+  line-height: 1;
+}
+.remove-row:hover { color: var(--bad); }

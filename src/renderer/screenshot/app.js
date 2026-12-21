@@ -72,6 +72,20 @@ const transToggle = document.getElementById("transToggle");
 const transLabel = document.getElementById("transLabel");
 const textEditor = document.getElementById("textEditor");
 const brushCursor = document.getElementById("brushCursor");
+// 取色放大镜（取色模式下跟随鼠标）。
+const loupe = document.createElement("div");
+loupe.id = "loupe";
+loupe.hidden = true;
+const loupeCanvas = document.createElement("canvas");
+const LOUPE_CELLS = 11;
+const LOUPE_CELL = 10;
+loupeCanvas.width = LOUPE_CELLS * LOUPE_CELL;
+loupeCanvas.height = LOUPE_CELLS * LOUPE_CELL;
+const loupeLabel = document.createElement("div");
+loupeLabel.className = "loupe-label";
+loupe.append(loupeCanvas, loupeLabel);
+document.getElementById("root").appendChild(loupe);
+const lctx = loupeCanvas.getContext("2d");
 
 const panel = document.getElementById("panel");
 const panelTitle = document.getElementById("panelTitle");
@@ -150,6 +164,8 @@ let activeTool = null; // rect|ellipse|arrow|pen|mosaic|text|emoji|null
 let longMode = false;
 // 从启动器“录屏”进入：首次确认选区后自动打开录屏弹层（只触发一次）。
 let recordIntent = false;
+// 作为取色器（"color"）或二维码区域选择（"qr"）打开；null 为普通截图。
+let pickMode = null;
 
 // 录屏状态（主进程推送）：录制中工具栏“录屏”变为“结束录制”。
 let recState = { recording: false, active: false, paused: false, elapsedMs: 0 };
@@ -252,6 +268,8 @@ api.onState((state) => {
   resetAll();
   updateView();
   recordIntent = state.recordIntent === true;
+  pickMode = state.pickMode === "color" || state.pickMode === "qr" ? state.pickMode : null;
+  root.dataset.pick = pickMode || "none";
   windowRects = sanitizeWindowRects(state.windowRects);
   hoverPoint =
     state.cursor && Number.isFinite(state.cursor.x) && Number.isFinite(state.cursor.y)
@@ -350,6 +368,8 @@ api.onRevealed(() => {
   requestAnimationFrame(() => {
     root.dataset.entering = "false";
   });
+  if (pickMode === "color") showToast("单击取色 · 右键或 Esc 退出");
+  else if (pickMode === "qr") showToast("框选二维码区域 · 右键或 Esc 退出");
 });
 
 api.onReset(() => {
@@ -377,6 +397,9 @@ function resetAll() {
   activeTool = null;
   longMode = false;
   recordIntent = false;
+  pickMode = null;
+  root.dataset.pick = "none";
+  loupe.hidden = true;
   transLayer = null;
   transVisible = false;
   translating = false;
@@ -734,6 +757,12 @@ function onPointerDown(ev) {
   if (!imageReady || ev.button !== 0) return;
   const p = toImageCoords(ev);
 
+  if (pickMode === "color") {
+    const c = pixelAt(p);
+    if (c) api.pickResult({ kind: "color", r: c[0], g: c[1], b: c[2] });
+    return;
+  }
+
   // 文字编辑中：点击别处先提交。
   if (!textEditor.hidden) {
     commitTextEditor();
@@ -832,6 +861,10 @@ function updateBrushCursor(ev) {
 window.addEventListener("pointerleave", () => updateBrushCursor(null));
 
 function onPointerMove(ev) {
+  if (pickMode === "color") {
+    if (imageReady) renderLoupe(ev);
+    return;
+  }
   updateBrushCursor(ev);
   if (pointer.mode === "idle") {
     if (imageReady && !longMode && !selection) {
@@ -938,6 +971,10 @@ function onPointerUp() {
   pointer.originSel = null;
   root.dataset.mode = longMode ? "idle" : "idle";
   render();
+  if (wasCreating && pickMode === "qr" && selection) {
+    sendQrRegion();
+    return;
+  }
   if (wasCreating && recordIntent && selection) {
     // 选区刚确认、工具栏刚出现：直接弹出录屏选项。
     recordIntent = false;
@@ -1076,6 +1113,7 @@ function renderHover() {
   const hasSel = !!(selection && selection.w > 0 && selection.h > 0);
   const active =
     imageReady &&
+    pickMode !== "color" &&
     !longMode &&
     !hasSel &&
     (pointer.mode === "idle" || (pointer.mode === "creating" && !pointer.moved));
@@ -3301,6 +3339,70 @@ function messageOf(err) {
   return typeof err === "string" ? err : err.message || String(err);
 }
 
+/* --------------------------- 取色 / 二维码选区 --------------------------- */
+
+function pixelAt(p) {
+  const x = clamp(Math.floor(p.x), 0, natW - 1);
+  const y = clamp(Math.floor(p.y), 0, natH - 1);
+  try {
+    return sctx.getImageData(x, y, 1, 1).data;
+  } catch {
+    return null;
+  }
+}
+
+function hex2(v) {
+  return v.toString(16).padStart(2, "0").toUpperCase();
+}
+
+function renderLoupe(ev) {
+  const p = toImageCoords(ev);
+  const cx = clamp(Math.floor(p.x), 0, natW - 1);
+  const cy = clamp(Math.floor(p.y), 0, natH - 1);
+  const half = (LOUPE_CELLS - 1) / 2;
+  lctx.imageSmoothingEnabled = false;
+  lctx.fillStyle = "#000";
+  lctx.fillRect(0, 0, loupeCanvas.width, loupeCanvas.height);
+  lctx.drawImage(
+    shot,
+    cx - half, cy - half, LOUPE_CELLS, LOUPE_CELLS,
+    0, 0, loupeCanvas.width, loupeCanvas.height,
+  );
+  lctx.strokeStyle = "rgba(255,255,255,0.9)";
+  lctx.lineWidth = 1.5;
+  lctx.strokeRect(half * LOUPE_CELL + 0.5, half * LOUPE_CELL + 0.5, LOUPE_CELL - 1, LOUPE_CELL - 1);
+  const c = pixelAt(p);
+  if (c) loupeLabel.textContent = `#${hex2(c[0])}${hex2(c[1])}${hex2(c[2])}  ${c[0]},${c[1]},${c[2]}`;
+  const size = loupeCanvas.width;
+  let left = ev.clientX + 18;
+  let top = ev.clientY + 18;
+  if (left + size + 8 > viewW) left = ev.clientX - size - 18;
+  if (top + size + 34 > viewH) top = ev.clientY - size - 44;
+  loupe.style.transform = `translate(${left}px, ${top}px)`;
+  loupe.hidden = false;
+}
+
+function sendQrRegion() {
+  const s = selection;
+  const x = Math.round(s.x);
+  const y = Math.round(s.y);
+  const w = Math.max(1, Math.round(s.w));
+  const h = Math.max(1, Math.round(s.h));
+  let data;
+  try {
+    data = sctx.getImageData(x, y, w, h).data;
+  } catch {
+    api.close();
+    return;
+  }
+  api.pickResult({
+    kind: "qr",
+    pixels: new Uint8Array(data.buffer, data.byteOffset, data.byteLength),
+    width: w,
+    height: h,
+  });
+}
+
 /* --------------------------- Toast --------------------------- */
 
 let toastTimer = null;
@@ -3367,6 +3469,7 @@ window.addEventListener("keydown", async (e) => {
   }
 
   if (inField) return;
+  if (pickMode) return;
 
   if ((e.key === "Delete" || e.key === "Backspace") && selectedIndex >= 0) {
     e.preventDefault();

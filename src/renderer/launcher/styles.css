@@ -494,6 +494,22 @@ body.window-drag-disabled .search-bar { cursor: default; }
   z-index: 30;
 }
 .context-menu[hidden] { display: none; }
+.binding-form { display: grid; gap: 7px; width: 250px; padding: 6px; font-size: 12px; }
+.binding-form strong { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.binding-form input {
+  width: 100%;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  outline: 0;
+  padding: 7px 9px;
+  background: var(--fill-soft);
+  color: var(--text);
+  font-size: 12px;
+}
+.binding-form input:focus { border-color: var(--brand-focus); }
+.binding-note { color: var(--muted); font-size: 10px; line-height: 1.4; }
+.binding-note.is-error { color: #e5484d; }
+.binding-actions { display: flex; justify-content: flex-end; gap: 6px; }
 .context-item {
   width: 100%;
   padding: 8px 12px;
@@ -1126,6 +1142,10 @@ kbd {
   font-size: 10px;
   text-align: center;
 }
+.entry-form { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; }
+.entry-form textarea, .entry-form .entry-wide { grid-column: 1 / -1; }
+.entry-form-actions { grid-column: 1 / -1; display: flex; justify-content: flex-end; gap: 6px; }
+.custom-item-actions { display: flex; gap: 2px; }
 
 /* ---- 插件页 ---- */
 .plugin-search {

@@ -77,6 +77,7 @@ contextBridge.exposeInMainWorld("screenshot", {
   onRevealed: (callback: () => void) =>
     ipcRenderer.on("screenshot:revealed", () => callback()),
   close: () => ipcRenderer.send("screenshot:close"),
+  pickResult: (result: unknown) => ipcRenderer.send("screenshot:pick-result", result),
   copyImage: (dataUrl: string): Promise<boolean> =>
     ipcRenderer.invoke("screenshot:copy-image", dataUrl),
   copyText: (text: string): Promise<boolean> =>

@@ -1,0 +1,71 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="light">
+  <head>
+    <meta charset="UTF-8" />
+    <meta http-equiv="Content-Security-Policy" content="default-src 'self'; img-src 'self' data:; style-src 'self'; script-src 'self'" />
+    <title>批量重命名</title>
+    <link rel="stylesheet" href="tool.css" />
+    <link rel="stylesheet" href="rename.css" />
+    <script src="common.js" defer></script>
+    <script src="rename.js" defer></script>
+  </head>
+  <body>
+    <header class="topbar">
+      <span class="brand">批量重命名</span>
+      <button id="addFiles" class="soft-button" type="button">添加文件</button>
+      <button id="clearFiles" class="soft-button" type="button">清空列表</button>
+      <div class="spacer"></div>
+      <button id="resetRules" class="soft-button" type="button">重置规则</button>
+      <button id="apply" class="soft-button primary" type="button" disabled>执行重命名</button>
+    </header>
+    <main class="main">
+      <section class="card rules">
+        <div class="card-title">查找替换</div>
+        <input id="find" class="field mono" spellcheck="false" placeholder="查找" />
+        <input id="replace" class="field mono" spellcheck="false" placeholder="替换为（正则可用 $1）" />
+        <div class="row">
+          <label class="check"><input id="useRegex" type="checkbox" />正则</label>
+          <label class="check"><input id="caseSensitive" type="checkbox" />区分大小写</label>
+        </div>
+        <div class="card-title">前缀 / 后缀</div>
+        <div class="row">
+          <input id="prefix" class="field grow" spellcheck="false" placeholder="前缀" />
+          <input id="suffix" class="field grow" spellcheck="false" placeholder="后缀" />
+        </div>
+        <div class="card-title">模板与编号</div>
+        <input id="template" class="field mono" spellcheck="false" placeholder="例如 照片_{n} 或 {name}_{n}，留空不用" />
+        <div class="row">
+          <label class="check">起始 <input id="start" class="field num" type="number" value="1" /></label>
+          <label class="check">步长 <input id="step" class="field num" type="number" value="1" /></label>
+          <label class="check">位数 <input id="pad" class="field num" type="number" min="0" max="10" value="0" /></label>
+        </div>
+        <div class="card-title">大小写</div>
+        <select id="caseMode" class="field">
+          <option value="keep">保持不变</option>
+          <option value="lower">全部小写</option>
+          <option value="upper">全部大写</option>
+          <option value="title">单词首字母大写</option>
+        </select>
+        <div class="card-title">扩展名</div>
+        <div class="row">
+          <label class="check"><input id="changeExtension" type="checkbox" />改为</label>
+          <input id="extension" class="field mono grow" spellcheck="false" placeholder="例如 jpg，留空去掉扩展名" disabled />
+        </div>
+      </section>
+      <section class="card col grow drop-target" id="dropZone">
+        <div class="row"><span class="card-title">预览</span><span id="summary" class="muted"></span></div>
+        <div class="scroll grow">
+          <table class="grid">
+            <thead><tr><th class="idx">#</th><th>原文件名</th><th>新文件名</th><th class="state">状态</th><th class="ops"></th></tr></thead>
+            <tbody id="rows"></tbody>
+          </table>
+          <div id="empty" class="empty">把文件拖到这里，或点击「添加文件」</div>
+        </div>
+      </section>
+    </main>
+    <footer class="statusbar">
+      <span id="status"></span>
+      <span>只改名不移动文件；有问题的行会跳过 · Esc 关闭</span>
+    </footer>
+  </body>
+</html>

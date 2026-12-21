@@ -35,6 +35,7 @@ interface HelperResponse {
   topmost?: boolean;
   hwnd?: string;
   title?: string;
+  process?: string;
 }
 
 export interface CaptureResult {
@@ -60,6 +61,33 @@ function withTimeout<T>(promise: Promise<T>, milliseconds: number): Promise<T> {
       },
     );
   });
+}
+
+export interface ClipboardInfo {
+  sequence: number;
+  /** Executable of the process that has the clipboard open right now, if any. */
+  holder: string;
+  /** Executable of the process that last set the clipboard. */
+  owner: string;
+  /** Whether the helper could open the clipboard to read the details. */
+  opened: boolean;
+  exclude: boolean;
+  viewerIgnore: boolean;
+  /** CanIncludeInClipboardHistory DWORD, -1 when absent. */
+  canInclude: number;
+  /** CanUploadToCloudClipboard DWORD, -1 when absent. */
+  canUpload: number;
+  files: string[];
+}
+
+/** A clipboard image read by the helper: raw top-down BGRA or a PNG file. */
+export interface ClipboardImageData {
+  format: "bgra" | "png";
+  width: number;
+  height: number;
+  data: Buffer;
+  /** Helper-computed hash of `data` (empty from older builds). */
+  hash: string;
 }
 
 export interface WindowInfo {
@@ -136,6 +164,15 @@ export class MouseHelper extends EventEmitter {
     return response.text ?? "";
   }
 
+  /**
+   * Whether a modifier or Space is still physically held. Null when the
+   * helper is an older build without the command.
+   */
+  async hotkeyKeysDown(): Promise<boolean | null> {
+    const response = (await this.request("keys", [], 800)) as HelperResponse & { down?: boolean };
+    return response.ok && typeof response.down === "boolean" ? response.down : null;
+  }
+
   async paste(): Promise<void> {
     const response = await this.request("paste");
     if (!response.ok) throw new Error(response.error ?? "paste simulation failed");
@@ -146,8 +183,153 @@ export class MouseHelper extends EventEmitter {
     if (!response.ok) throw new Error(response.error ?? "hotkey configuration failed");
   }
 
+  /**
+   * Long right-press threshold in ms; 0 turns it off so the hook never holds
+   * the right button back. The helper then emits {type:"rclick"} events.
+   */
+  async setRightLongPress(milliseconds: number): Promise<void> {
+    const value = Math.max(0, Math.round(milliseconds));
+    const response = await this.request("rclick", [String(value)]);
+    if (!response.ok) throw new Error(response.error ?? "right long-press configuration failed");
+  }
+
   async focusWindow(handle: bigint | number): Promise<boolean> {
     const response = await this.request("focus", [String(handle)], 1_000);
+    return response.ok;
+  }
+
+  /** The current foreground window; null when unknown (older helper builds). */
+  async getForegroundWindow(): Promise<{ hwnd: string; title: string; process: string } | null> {
+    const response = await this.request("fg", [], 800);
+    if (!response.ok || !response.hwnd || response.hwnd === "0") return null;
+    return { hwnd: response.hwnd, title: response.title ?? "", process: response.process ?? "" };
+  }
+
+  /**
+   * Clipboard privacy flags, CF_HDROP paths and the process holding the
+   * clipboard open. Null when the helper is unavailable.
+   */
+  async getClipboardInfo(): Promise<ClipboardInfo | null> {
+    const response = (await this.request("clipinfo", [], 1_500)) as HelperResponse & Partial<ClipboardInfo>;
+    if (!response.ok) return null;
+    return {
+      sequence: response.sequence ?? 0,
+      holder: typeof response.holder === "string" ? response.holder : "",
+      owner: typeof response.owner === "string" ? response.owner : "",
+      opened: response.opened === true,
+      exclude: response.exclude === true,
+      viewerIgnore: response.viewerIgnore === true,
+      canInclude: typeof response.canInclude === "number" ? response.canInclude : -1,
+      canUpload: typeof response.canUpload === "number" ? response.canUpload : -1,
+      files: Array.isArray(response.files)
+        ? response.files.filter((item): item is string => typeof item === "string")
+        : [],
+    };
+  }
+
+  /** Put files on the clipboard as an Explorer copy (CF_HDROP). */
+  async setClipboardFiles(files: string[]): Promise<boolean> {
+    const list = files.filter((file) => file && !file.includes("\n"));
+    if (list.length === 0) return false;
+    const hex = Buffer.from(list.join("\n"), "utf8").toString("hex");
+    const response = await this.request("setfiles", [hex], 2_000);
+    return response.ok;
+  }
+
+  /**
+   * Read the clipboard image in the helper and stream it over a named pipe, so
+   * the main thread never decodes a large bitmap. Images above `maxPixels` are
+   * refused before any copy. Null when there is no image, it is too large, or
+   * the helper is an older build without the command.
+   */
+  async readClipboardImage(maxPixels: number): Promise<ClipboardImageData | null> {
+    const pipeName = `dockwisp-clip-${process.pid}-${randomBytes(8).toString("hex")}`;
+    const server = createServer();
+    const payload = new Promise<{ header: Buffer; body: Buffer }>((resolve, reject) => {
+      server.once("connection", (socket) => {
+        // Pixels are copied chunk by chunk into one buffer sized from the
+        // header, so no single step copies the whole image on the main thread.
+        const header = Buffer.alloc(16);
+        let headerBytes = 0;
+        let target: Buffer | null = null;
+        const chunks: Buffer[] = [];
+        let offset = 0;
+        let sinceYield = 0;
+        socket.on("data", (chunk: Buffer) => {
+          // libuv drains many pipe completions per poll phase; pausing every
+          // few MB lets timers and input events run in between.
+          sinceYield += chunk.length;
+          if (sinceYield >= 4 << 20) {
+            sinceYield = 0;
+            socket.pause();
+            setTimeout(() => socket.resume(), 0);
+          }
+          let rest = chunk;
+          if (headerBytes < 16) {
+            const take = Math.min(16 - headerBytes, rest.length);
+            rest.copy(header, headerBytes, 0, take);
+            headerBytes += take;
+            rest = rest.subarray(take);
+            if (headerBytes === 16 && header.readUInt32LE(4) === 1) {
+              target = Buffer.allocUnsafe(header.readUInt32LE(8) * header.readUInt32LE(12) * 4);
+            }
+          }
+          if (rest.length === 0) return;
+          if (target) {
+            const room = target.length - offset;
+            if (room > 0) rest.copy(target, offset, 0, Math.min(room, rest.length));
+            offset += rest.length;
+          } else {
+            chunks.push(rest);
+            offset += rest.length;
+          }
+        });
+        socket.once("end", () => {
+          if (headerBytes < 16 || header.toString("latin1", 0, 4) !== "DWCI") {
+            reject(new Error("invalid clipboard image header"));
+          } else if (target) {
+            if (offset === target.length) resolve({ header, body: target });
+            else reject(new Error(`clipboard image size mismatch (${offset}/${target.length})`));
+          } else {
+            resolve({ header, body: Buffer.concat(chunks) });
+          }
+        });
+        socket.once("error", reject);
+      });
+      server.once("error", reject);
+    });
+    payload.catch(() => undefined);
+    try {
+      await new Promise<void>((resolve, reject) => {
+        server.once("error", reject);
+        server.listen(`\\\\.\\pipe\\${pipeName}`, () => {
+          server.off("error", reject);
+          resolve();
+        });
+      });
+      const response = (await this.request(
+        "clipimage",
+        [String(Math.max(1, Math.floor(maxPixels))), pipeName],
+        5_000,
+      )) as HelperResponse & { format?: string; hash?: string };
+      if (!response.ok || (response.format !== "bgra" && response.format !== "png")) return null;
+      const { header, body } = await withTimeout(payload, 3_000);
+      const width = header.readUInt32LE(8);
+      const height = header.readUInt32LE(12);
+      if (response.format === "bgra" && body.length !== width * height * 4) return null;
+      return { format: response.format, width, height, data: body, hash: response.hash ?? "" };
+    } finally {
+      server.close();
+    }
+  }
+
+  /**
+   * Keep a copy of every clipboard format inside the helper ("save"), put it
+   * back ("restore") or discard it ("drop"). Used around the simulated copy of
+   * the super panel so the main process never touches large clipboard images.
+   */
+  async clipboardSnapshot(mode: "save" | "restore" | "drop"): Promise<boolean> {
+    const response = await this.request("clipsnap", [mode], 3_000);
     return response.ok;
   }
 

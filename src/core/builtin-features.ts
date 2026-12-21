@@ -103,6 +103,84 @@ export const BUILTIN_FEATURES: BuiltinFeature[] = [
       "video editor",
     ],
   },
+  {
+    id: "builtin:clipboard",
+    title: "剪贴板历史",
+    keywords: ["剪贴板", "剪切板", "粘贴板", "复制历史", "clipboard", "clip", "history"],
+  },
+  {
+    id: "builtin:color-picker",
+    title: "取色器",
+    keywords: ["取色", "取色器", "吸管", "屏幕取色", "颜色", "color picker", "color", "eyedropper"],
+  },
+  {
+    id: "builtin:ruler",
+    title: "屏幕尺子",
+    keywords: ["尺子", "屏幕尺子", "标尺", "测量", "ruler", "measure"],
+  },
+  {
+    id: "builtin:qrcode",
+    title: "二维码",
+    keywords: ["二维码", "生成二维码", "识别二维码", "扫码", "qrcode", "qr", "qr code"],
+  },
+  {
+    id: "builtin:regex",
+    title: "正则测试",
+    keywords: ["正则", "正则测试", "正则表达式", "regex", "regexp", "regular expression"],
+  },
+  {
+    id: "builtin:json",
+    title: "JSON 格式化",
+    keywords: ["json", "json格式化", "格式化json", "json压缩", "json format", "beautify"],
+  },
+  {
+    id: "builtin:notes",
+    title: "便签",
+    keywords: ["便签", "便利贴", "待办", "笔记", "todo", "note", "notes", "sticky"],
+  },
+  {
+    id: "builtin:env",
+    title: "环境变量",
+    keywords: ["环境变量", "系统变量", "path", "env", "environment", "环境"],
+  },
+  {
+    id: "builtin:rename",
+    title: "批量重命名",
+    keywords: ["批量重命名", "重命名", "改名", "批量改名", "rename", "batch rename"],
+  },
+  {
+    id: "builtin:hash",
+    title: "文件哈希校验",
+    keywords: ["哈希", "校验", "校验和", "hash", "md5", "sha1", "sha256", "checksum"],
+  },
+  {
+    id: "builtin:image-compress",
+    title: "图片压缩",
+    keywords: ["图片压缩", "压缩图片", "图片缩放", "缩放图片", "改尺寸", "compress", "resize"],
+  },
+  {
+    id: "builtin:port",
+    title: "端口占用查询",
+    keywords: ["端口", "端口占用", "占用端口", "端口查询", "port", "netstat", "8080"],
+  },
+  {
+    id: "builtin:ip",
+    title: "本机 IP 信息",
+    keywords: ["ip", "ip地址", "本机ip", "内网ip", "网卡", "网卡信息", "ipconfig", "mac地址"],
+  },
+  {
+    id: "builtin:plain-text-paste",
+    title: "粘贴为纯文本",
+    keywords: [
+      "粘贴为纯文本",
+      "纯文本粘贴",
+      "粘贴纯文本",
+      "去格式粘贴",
+      "无格式粘贴",
+      "plain text",
+      "paste plain",
+    ],
+  },
 ];
 
 /** Precompute the search forms for every title + keyword once at load time. */

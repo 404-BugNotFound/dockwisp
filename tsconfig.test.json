@@ -15,6 +15,7 @@
     "src/main/usage-store.ts",
     "src/main/start-apps.ts",
     "src/main/ffmpeg.ts",
+    "src/main/path-probe.ts",
     "tests/**/*.ts"
   ]
 }

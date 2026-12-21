@@ -1,0 +1,36 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="light">
+  <head>
+    <meta charset="UTF-8" />
+    <meta http-equiv="Content-Security-Policy" content="default-src 'self'; img-src 'self' data:; style-src 'self'; script-src 'self'" />
+    <title>取色器</title>
+    <link rel="stylesheet" href="tool.css" />
+    <link rel="stylesheet" href="color.css" />
+    <script src="common.js" defer></script>
+    <script src="color.js" defer></script>
+  </head>
+  <body>
+    <header class="topbar">
+      <span class="brand">取色器</span>
+      <div class="spacer"></div>
+      <button id="pick" class="soft-button primary" type="button" title="从屏幕取色 (Space)">屏幕取色</button>
+    </header>
+    <main class="color-main">
+      <div class="swatch-row">
+        <div id="swatch" class="swatch"></div>
+        <input id="native" type="color" value="#3c78e6" title="调色板" />
+      </div>
+      <div class="formats">
+        <button class="format" data-key="hex" type="button"><span class="format-label">HEX</span><span class="format-value mono" id="hex"></span></button>
+        <button class="format" data-key="rgb" type="button"><span class="format-label">RGB</span><span class="format-value mono" id="rgb"></span></button>
+        <button class="format" data-key="hsl" type="button"><span class="format-label">HSL</span><span class="format-value mono" id="hsl"></span></button>
+      </div>
+      <div class="card-title">最近取色</div>
+      <div id="history" class="history"></div>
+    </main>
+    <footer class="statusbar">
+      <span>点击格式即可复制；屏幕取色后自动复制 HEX</span>
+      <span>Esc 关闭</span>
+    </footer>
+  </body>
+</html>

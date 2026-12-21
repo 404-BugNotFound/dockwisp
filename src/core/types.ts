@@ -173,7 +173,18 @@ export interface BuiltinMatch {
     | "translate-window"
     | "convert-to"
     | "lan-transfer"
-    | "video-editor";
+    | "video-editor"
+    | "clipboard-history"
+    | "clipboard-paste"
+    | "clipboard-candidate"
+    | "phrase-paste"
+    | "web-open"
+    | "port-search"
+    | "port-kill"
+    | "ip-search"
+    | "ip-public"
+    | "plain-text-paste"
+    | "tool";
   title: string;
   subtitle: string;
   score: number;

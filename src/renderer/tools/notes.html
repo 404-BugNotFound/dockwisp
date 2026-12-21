@@ -1,0 +1,26 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="light">
+  <head>
+    <meta charset="UTF-8" />
+    <meta http-equiv="Content-Security-Policy" content="default-src 'self'; img-src 'self' data:; style-src 'self'; script-src 'self'" />
+    <title>便签</title>
+    <link rel="stylesheet" href="tool.css" />
+    <link rel="stylesheet" href="notes.css" />
+    <script src="common.js" defer></script>
+    <script src="notes.js" defer></script>
+  </head>
+  <body>
+    <header class="topbar">
+      <span class="brand">便签</span>
+      <input id="filter" class="field grow" spellcheck="false" placeholder="搜索便签" />
+      <button id="newNote" class="soft-button primary" type="button">新建</button>
+    </header>
+    <main class="board-main scroll">
+      <div id="list" class="note-list"></div>
+    </main>
+    <footer class="statusbar">
+      <span id="status"></span>
+      <span>点击打开 · 行首写 [ ] 变成待办</span>
+    </footer>
+  </body>
+</html>

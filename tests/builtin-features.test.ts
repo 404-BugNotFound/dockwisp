@@ -71,8 +71,47 @@ test("置顶 / topmost hit 窗口置顶", () => {
   assert.ok(ids("always on top").includes("builtin:topmost"), "always on top");
 });
 
-test("unrelated words do not match", () => {
-  assert.deepEqual(matchBuiltinFeatures(""), []);
+test("tool windows are reachable by Chinese, English and initials", () => {
+  const cases: Array<[string, string]> = [
+    ["取色", "builtin:color-picker"],
+    ["qsq", "builtin:color-picker"],
+    ["尺子", "builtin:ruler"],
+    ["二维码", "builtin:qrcode"],
+    ["qr", "builtin:qrcode"],
+    ["正则", "builtin:regex"],
+    ["regex", "builtin:regex"],
+    ["json", "builtin:json"],
+    ["便签", "builtin:notes"],
+    ["todo", "builtin:notes"],
+    ["环境变量", "builtin:env"],
+    ["hjbl", "builtin:env"],
+    ["重命名", "builtin:rename"],
+    ["rename", "builtin:rename"],
+    ["md5", "builtin:hash"],
+    ["哈希", "builtin:hash"],
+    ["图片压缩", "builtin:image-compress"],
+    ["resize", "builtin:image-compress"],
+  ];
+  for (const [query, id] of cases) assert.ok(ids(query).includes(id), `${query} → ${id}`);
+});
+
+test("port / IP / plain-text paste are reachable from the search box", () => {
+  const cases: Array<[string, string]> = [
+    ["端口", "builtin:port"],
+    ["端口占用", "builtin:port"],
+    ["port", "builtin:port"],
+    ["ip", "builtin:ip"],
+    ["ip地址", "builtin:ip"],
+    ["本机ip", "builtin:ip"],
+    ["网卡", "builtin:ip"],
+    ["粘贴为纯文本", "builtin:plain-text-paste"],
+    ["去格式粘贴", "builtin:plain-text-paste"],
+    ["plain text", "builtin:plain-text-paste"],
+  ];
+  for (const [query, id] of cases) assert.ok(ids(query).includes(id), `${query} → ${id}`);
+});
+
+test("unrelated words do not match", () => {  assert.deepEqual(matchBuiltinFeatures(""), []);
   assert.deepEqual(matchBuiltinFeatures("   "), []);
   assert.equal(ids("qwerty").length, 0, "qwerty 不应命中");
   assert.equal(ids("天气预报").length, 0, "天气预报 不应命中");

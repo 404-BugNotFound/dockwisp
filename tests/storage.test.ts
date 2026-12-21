@@ -123,6 +123,18 @@ test("defaults and normalizes topmost hotkey", () => {
   assert.equal(new SettingsStore(root).get().topmostHotkey, "Ctrl+Alt+T");
 });
 
+test("defaults and normalizes the plain-text paste hotkey", () => {
+  const root = mkdtempSync(path.join(os.tmpdir(), "dockwisp-plaintext-"));
+  const settings = new SettingsStore(root);
+  assert.equal(settings.get().plainTextPasteHotkey, "", "默认不绑定");
+  settings.update({ plainTextPasteHotkey: "  Ctrl+Alt+V  " });
+  assert.equal(new SettingsStore(root).get().plainTextPasteHotkey, "Ctrl+Alt+V");
+  settings.update({ plainTextPasteHotkey: "   " });
+  assert.equal(new SettingsStore(root).get().plainTextPasteHotkey, "");
+  settings.update({ plainTextPasteHotkey: 42 as never });
+  assert.equal(new SettingsStore(root).get().plainTextPasteHotkey, "");
+});
+
 test("persists valid launcher position and rejects invalid", () => {
   const root = mkdtempSync(path.join(os.tmpdir(), "dockwisp-pos-"));
   const settings = new SettingsStore(root);

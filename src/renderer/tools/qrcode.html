@@ -1,0 +1,72 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="light">
+  <head>
+    <meta charset="UTF-8" />
+    <meta http-equiv="Content-Security-Policy" content="default-src 'self'; img-src 'self' data:; style-src 'self'; script-src 'self'" />
+    <title>二维码</title>
+    <link rel="stylesheet" href="tool.css" />
+    <link rel="stylesheet" href="qrcode.css" />
+    <script src="common.js" defer></script>
+    <script src="qrcode.js" defer></script>
+  </head>
+  <body>
+    <header class="topbar">
+      <span class="brand">二维码</span>
+      <div class="seg" role="group" aria-label="模式">
+        <button id="tabGen" class="seg-button" type="button" aria-pressed="true">生成</button>
+        <button id="tabScan" class="seg-button" type="button" aria-pressed="false">识别</button>
+      </div>
+      <div class="spacer"></div>
+    </header>
+
+    <main id="genView" class="main">
+      <section class="card col grow">
+        <div class="card-title">内容</div>
+        <textarea id="genText" class="area grow" spellcheck="false" placeholder="输入文字或链接，自动生成二维码"></textarea>
+        <div class="row">
+          <label class="check">容错
+            <select id="level" class="field">
+              <option value="L">L 7%</option>
+              <option value="M" selected>M 15%</option>
+              <option value="Q">Q 25%</option>
+              <option value="H">H 30%</option>
+            </select>
+          </label>
+          <span id="genCount" class="muted"></span>
+        </div>
+      </section>
+      <section class="card qr-card">
+        <div class="qr-box"><img id="qrImage" alt="二维码" hidden /><span id="qrEmpty" class="muted">等待输入</span></div>
+        <div class="row">
+          <button id="copyQr" class="soft-button" type="button" disabled>复制图片</button>
+          <button id="saveQr" class="soft-button" type="button" disabled>保存 PNG</button>
+        </div>
+      </section>
+    </main>
+
+    <main id="scanView" class="main" hidden>
+      <section class="card col grow">
+        <div class="row">
+          <button id="scanScreen" class="soft-button primary" type="button">框选屏幕识别</button>
+          <button id="scanClipboard" class="soft-button" type="button">识别剪贴板图片</button>
+          <span class="muted">也可以把图片拖到这里</span>
+        </div>
+        <div id="dropZone" class="drop-zone">
+          <img id="scanPreview" alt="" hidden />
+          <span id="dropHint" class="muted">拖入二维码图片</span>
+        </div>
+        <div class="card-title">识别结果</div>
+        <textarea id="scanText" class="area result" spellcheck="false" readonly placeholder="识别出的内容显示在这里"></textarea>
+        <div class="row">
+          <button id="copyScan" class="soft-button" type="button" disabled>复制</button>
+          <button id="openScan" class="soft-button" type="button" disabled>打开链接</button>
+        </div>
+      </section>
+    </main>
+
+    <footer class="statusbar">
+      <span id="status"></span>
+      <span>Esc 关闭</span>
+    </footer>
+  </body>
+</html>

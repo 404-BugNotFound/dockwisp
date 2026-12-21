@@ -1,6 +1,9 @@
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { CommandType, PinnedMatch, SearchInput } from "../core/types";
+import { normalizeQuickPhrases, type QuickPhrase } from "../core/quick-phrases";
+import { DEFAULT_WEB_SHORTCUTS, normalizeWebShortcuts, type WebShortcut } from "../core/web-shortcuts";
+import { SHORTCUT_BINDING_LIMIT, type ShortcutBinding } from "../core/shortcut-bindings";
 
 export interface TranslationSettings {
   provider: "mymemory" | "libretranslate";
@@ -35,6 +38,22 @@ export interface AppSettings {
   recordQuality: RecordQuality;
   /** ffmpeg.exe used by the video toolbox; empty means auto-detect. */
   ffmpegPath: string;
+  /** Record clipboard history (text, files, images). */
+  clipboardEnabled: boolean;
+  /** Opens the clipboard history; empty disables the hotkey. */
+  clipboardHotkey: string;
+  /** Global hotkey that converts the clipboard to plain text and pastes it. */
+  plainTextPasteHotkey: string;
+  /** Opens the super panel for the current selection; empty disables it. */
+  superPanelHotkey: string;
+  /** Holding the right mouse button opens the super panel (off by default). */
+  rightLongPressSuperPanel: boolean;
+  /** Text snippets pasted by abbreviation or title. */
+  quickPhrases: QuickPhrase[];
+  /** "bd 关键词"-style web searches; unset in old files means the defaults. */
+  webShortcuts: WebShortcut[];
+  /** Aliases and global hotkeys bound to launcher results. */
+  shortcutBindings: ShortcutBinding[];
 }
 
 export const DEFAULT_SETTINGS: AppSettings = {
@@ -60,6 +79,15 @@ export const DEFAULT_SETTINGS: AppSettings = {
   lanReceiveDirectory: "",
   recordQuality: "high",
   ffmpegPath: "",
+  clipboardEnabled: true,
+  clipboardHotkey: "Alt+V",
+  // Unbound by default: pasting as plain text is a deliberate choice.
+  plainTextPasteHotkey: "",
+  superPanelHotkey: "Ctrl+Alt+Space",
+  rightLongPressSuperPanel: false,
+  quickPhrases: [],
+  webShortcuts: DEFAULT_WEB_SHORTCUTS,
+  shortcutBindings: [],
 };
 
 const THEME_VALUES = new Set<ThemePreference>(["system", "light", "dark"]);
@@ -106,6 +134,25 @@ function normalizePinnedMatches(value: unknown): PinnedMatch[] {
 }
 
 const POSITION_LIMIT = 100_000;
+
+function normalizeShortcutBindings(value: unknown): ShortcutBinding[] {
+  if (!Array.isArray(value)) return [];
+  const result: ShortcutBinding[] = [];
+  const seen = new Set<string>();
+  for (const item of value) {
+    if (!item || typeof item !== "object") continue;
+    const raw = item as Record<string, unknown>;
+    const target = normalizePinnedMatch(raw.target);
+    if (!target || seen.has(target.id)) continue;
+    const alias = typeof raw.alias === "string" ? raw.alias.trim().replace(/\s+/g, "") : "";
+    const hotkey = typeof raw.hotkey === "string" ? raw.hotkey.trim() : "";
+    if (!alias && !hotkey) continue;
+    seen.add(target.id);
+    result.push({ id: target.id, alias, hotkey, target });
+    if (result.length >= SHORTCUT_BINDING_LIMIT) break;
+  }
+  return result;
+}
 
 /** Accept only a pair of finite, bounded integers; anything else becomes null. */
 function normalizeLauncherPosition(value: unknown): { x: number; y: number } | null {
@@ -175,6 +222,23 @@ function normalizeSettings(value: Partial<AppSettings>): AppSettings {
         ? (value.recordQuality as RecordQuality)
         : DEFAULT_SETTINGS.recordQuality,
     ffmpegPath: typeof value.ffmpegPath === "string" ? value.ffmpegPath.trim() : "",
+    clipboardEnabled: value.clipboardEnabled !== false,
+    clipboardHotkey:
+      typeof value.clipboardHotkey === "string"
+        ? value.clipboardHotkey.trim()
+        : DEFAULT_SETTINGS.clipboardHotkey,
+    plainTextPasteHotkey:
+      typeof value.plainTextPasteHotkey === "string"
+        ? value.plainTextPasteHotkey.trim()
+        : DEFAULT_SETTINGS.plainTextPasteHotkey,
+    superPanelHotkey:
+      typeof value.superPanelHotkey === "string"
+        ? value.superPanelHotkey.trim()
+        : DEFAULT_SETTINGS.superPanelHotkey,
+    rightLongPressSuperPanel: value.rightLongPressSuperPanel === true,
+    quickPhrases: normalizeQuickPhrases(value.quickPhrases),
+    webShortcuts: normalizeWebShortcuts(value.webShortcuts),
+    shortcutBindings: normalizeShortcutBindings(value.shortcutBindings),
   };
 }
 

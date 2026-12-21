@@ -1,0 +1,48 @@
+.hash-list { display: flex; flex-direction: column; gap: 8px; }
+.hash-item {
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--panel-2);
+}
+.hash-head { display: flex; gap: 8px; align-items: baseline; margin-bottom: 6px; }
+.hash-name { font-weight: 650; word-break: break-all; }
+.hash-size { color: var(--muted); font-size: 11px; white-space: nowrap; }
+.hash-row {
+  display: grid;
+  grid-template-columns: 56px 1fr auto;
+  gap: 8px;
+  align-items: center;
+  padding: 2px 0;
+}
+.hash-row .label { color: var(--muted); font-size: 11px; font-weight: 700; }
+.hash-row .value { font-family: var(--mono); font-size: 12px; word-break: break-all; }
+.hash-row.match .value { color: var(--ok); font-weight: 700; }
+.hash-row.mismatch .value { color: var(--bad); }
+.compare { font-weight: 700; white-space: nowrap; }
+.compare.ok { color: var(--ok); }
+.compare.bad { color: var(--bad); }
+.progress { height: 4px; border-radius: 2px; background: var(--line); overflow: hidden; }
+.progress > div { height: 100%; background: var(--accent); width: 0; }
+
+.image-opts { width: 290px; flex: 0 0 auto; overflow: auto; }
+.image-opts .card-title { margin-top: 4px; }
+.image-opts input[type="range"] { flex: 1 1 auto; accent-color: var(--accent); }
+.num { width: 90px; }
+.spacer-v { flex: 1 1 auto; min-height: 8px; }
+.small { font-size: 11px; line-height: 1.5; }
+td.size, th.size { width: 260px; }
+td.ops, th.ops { width: 70px; }
+td.file { word-break: break-all; }
+.drop-hint {
+  position: fixed;
+  inset: 52px 12px 42px;
+  display: grid;
+  place-items: center;
+  border: 2px dashed var(--accent);
+  border-radius: 12px;
+  background: color-mix(in srgb, var(--bg) 85%, transparent);
+  pointer-events: none;
+  z-index: 30;
+}
+body:not(.dragging) .drop-hint { display: none; }

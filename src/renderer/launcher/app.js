@@ -525,6 +525,8 @@ async function runSearch(input, quiet = false) {
     ? { type: "files", data: fileTagPaths.slice() }
     : { type: "text", data: query.value });
   const token = ++searchToken;
+  // A fresh result set replaces the rows; any armed "end process" state is gone.
+  resetArmedPortRow();
   const fileMode = isFileModeInput(resolved);
   // Any new search invalidates a pending indexing re-poll.
   clearFilePoll();
@@ -556,7 +558,16 @@ async function runSearch(input, quiet = false) {
       resolved.type === "text" && (!resolved.data || resolved.data.length === 0);
 
     if (isEmptyText) {
-      homeMatches = list;
+      // Actions for something just copied come first as normal rows, with the
+      // pinned items listed under them; otherwise the pinned grid is shown.
+      const candidates = list.filter((match) => match.action === "clipboard-candidate");
+      homeMatches = list.filter((match) => match.action !== "clipboard-candidate");
+      if (candidates.length > 0) {
+        matches = [...candidates, ...homeMatches];
+        selected = 0;
+        showResults();
+        return;
+      }
       matches = [];
       selected = 0;
       showEmptyHome();
@@ -714,12 +725,51 @@ function activate(index) {
     query.focus();
     return;
   }
+  // Builtin clipboard-history switch
+  if (match.kind === "builtin" && match.action === "clipboard-history") {
+    query.value = "剪贴板 ";
+    closeContextMenu();
+    runSearch();
+    query.focus();
+    return;
+  }
+  // Builtin port-search switch
+  if (match.kind === "builtin" && match.action === "port-search") {
+    query.value = "端口 ";
+    closeContextMenu();
+    runSearch();
+    query.focus();
+    return;
+  }
+  // Builtin ip-search switch
+  if (match.kind === "builtin" && match.action === "ip-search") {
+    query.value = "ip";
+    closeContextMenu();
+    runSearch();
+    query.focus();
+    return;
+  }
+  // Ending a process takes two Enters on the same row; main keeps the armed
+  // state so typing or a refresh cannot leave a kill half-confirmed.
+  if (match.kind === "builtin" && match.action === "port-kill") {
+    void runPortKill(match);
+    return;
+  }
   // Toggle always-on-top for a window row; the launcher stays open.
   if (match.kind === "builtin" && match.action === "toggle-topmost") {
     void runToggleTopmost(match);
     return;
   }
-  // Convert-to: run in-process, showing a spinner on this row, then a toast
+  // Public IP lookup: network request on request only, result copied + toast.
+  if (match.kind === "builtin" && match.action === "ip-public") {
+    void runPublicIp(match);
+    return;
+  }
+  // Paste as plain text: main hides the launcher and pastes; report failures.
+  if (match.kind === "builtin" && match.action === "plain-text-paste") {
+    void runPlainTextPaste(match);
+    return;
+  }  // Convert-to: run in-process, showing a spinner on this row, then a toast
   // with open / reveal actions. The launcher stays open during conversion.
   if (match.kind === "builtin" && match.action === "convert-to") {
     void runConvertTo(match);
@@ -783,11 +833,111 @@ async function runToggleTopmost(match) {
   }
 }
 
-async function executeMatch(match) {
-  if (!match) return;
+/* ---------- port rows: two-step kill (state lives in main) ---------- */
+// The row armed by the first Enter; a second Enter on it ends the process.
+let armedPortMatchId = null;
+
+function resetArmedPortRow() {
+  if (!armedPortMatchId) return;
+  const row = matches.find((item) => item.id === armedPortMatchId);
+  armedPortMatchId = null;
+  if (row && row.baseSubtitle) row.subtitle = row.baseSubtitle;
+}
+
+async function runPortKill(match) {
+  if (match.killing) return;
+  match.killing = true;
+  // Remember the row's original text once; the armed state rewrites it.
+  if (!match.baseSubtitle) match.baseSubtitle = match.subtitle;
+  // Arming a different row cancels the previous one.
+  if (armedPortMatchId && armedPortMatchId !== match.id) resetArmedPortRow();
+  match.subtitle = "正在处理…";
+  renderResults();
   try {
     const result = await api.execute(match.id);
-    handleRemovedResult(result);
+    match.killing = false;
+    if (result && result.armed) {
+      // First Enter: armed; the next Enter on this row ends the process.
+      armedPortMatchId = match.id;
+      match.subtitle = `${result.message || "再按一次 Enter 确认结束"}（8 秒内有效）`;
+      renderResults();
+      showToast(result.message || "再按一次 Enter 确认");
+      return;
+    }
+    armedPortMatchId = null;
+    showToast((result && result.message) || "已结束");
+    if (result && result.ok && result.port) {
+      // Re-run the search so the killed process disappears from the list.
+      if (query.value) runSearch(undefined, true);
+    } else if (!result || !result.ok) {
+      match.subtitle = match.baseSubtitle;
+      renderResults();
+    }
+  } catch (error) {
+    match.killing = false;
+    armedPortMatchId = null;
+    match.subtitle = match.baseSubtitle;
+    renderResults();
+    showToast(error.message || String(error));
+  }
+}
+
+/* ---------- public IP ---------- */
+// The launcher stays open while the request runs; the row shows the outcome and
+// the address is copied to the clipboard.
+async function runPublicIp(match) {
+  if (match.loading) return;
+  match.loading = true;
+  const originalSubtitle = match.subtitle;
+  match.subtitle = "查询中…联网请求 api.ipify.org";
+  renderResults();
+  try {
+    const result = await api.execute(match.id);
+    match.loading = false;
+    match.subtitle =
+      result && result.ok
+        ? (result.message || "外网 IP 已复制") + "（不再联网）"
+        : (result && result.message) || "查询失败";
+    renderResults();
+    showToast((result && (result.message || result.error)) || "查询失败");
+  } catch (error) {
+    match.loading = false;
+    match.subtitle = originalSubtitle;
+    renderResults();
+    showToast(error.message || String(error));
+  }
+}
+
+/* ---------- paste as plain text ---------- */
+// Main keeps the launcher open until the clipboard is written; a failure comes
+// back as a message (Sunlogin and other remote tools can hold the clipboard).
+async function runPlainTextPaste(match) {
+  if (match.loading) return;
+  match.loading = true;
+  try {
+    const result = await api.execute(match.id);
+    if (!result || !result.ok) showToast((result && result.message) || "没有可粘贴的文本");
+  } catch (error) {
+    showToast(error.message || String(error));
+  } finally {
+    match.loading = false;
+  }
+}
+
+async function executeMatch(match) {  if (!match) return;
+  try {
+    const result = await api.execute(match.id);
+    if (handleRemovedResult(result)) return;
+    // A refused action (e.g. the clipboard stayed busy) explains itself in the
+    // launcher; clipboard history rows already raise their own notification.
+    if (
+      result &&
+      result.ok === false &&
+      result.message &&
+      match.action !== "clipboard-paste"
+    ) {
+      showToast(result.message);
+    }
   } catch (error) {
     showToast(error.message || String(error));
   }
@@ -846,8 +996,166 @@ function isWindowRow(match) {
   );
 }
 
+function isClipboardRow(match) {
+  return !!match && match.kind === "builtin" && match.action === "clipboard-paste";
+}
+
+// Results tied to the current query, a transient window or file list cannot be
+// replayed later, so they get no alias / hotkey.
+const UNBINDABLE_ACTIONS = new Set([
+  "info",
+  "file-indexing",
+  "copy",
+  "translate",
+  "focus-window",
+  "toggle-topmost",
+  "convert-to",
+  "lan-transfer",
+  "video-editor",
+  "clipboard-paste",
+  "clipboard-candidate",
+  "port-kill",
+  "ip-public",
+]);
+
+function canBindMatch(match) {
+  if (!match || isStatusRow(match)) return false;
+  if (match.kind !== "builtin") return true;
+  return !UNBINDABLE_ACTIONS.has(match.action);
+}
+
+let bindingsById = new Map();
+function setBindings(list) {
+  bindingsById = new Map((list || []).map((binding) => [binding.id, binding]));
+}
+
+const MODIFIER_KEYS = new Set(["Control", "Alt", "Shift", "Meta"]);
+// Electron accelerator from a keydown, or "" while only modifiers are held.
+function acceleratorFromEvent(event) {
+  if (MODIFIER_KEYS.has(event.key)) return "";
+  const parts = [];
+  if (event.ctrlKey) parts.push("Ctrl");
+  if (event.altKey) parts.push("Alt");
+  if (event.shiftKey) parts.push("Shift");
+  if (event.metaKey) parts.push("Super");
+  const code = event.code || "";
+  let key = "";
+  if (/^Key[A-Z]$/.test(code)) key = code.slice(3);
+  else if (/^Digit\d$/.test(code)) key = code.slice(5);
+  else if (/^Numpad\d$/.test(code)) key = `num${code.slice(6)}`;
+  else if (/^F\d{1,2}$/.test(code)) key = code;
+  else {
+    const named = {
+      Space: "Space", Enter: "Enter", Tab: "Tab", Backspace: "Backspace", Delete: "Delete",
+      Insert: "Insert", Home: "Home", End: "End", PageUp: "PageUp", PageDown: "PageDown",
+      ArrowUp: "Up", ArrowDown: "Down", ArrowLeft: "Left", ArrowRight: "Right",
+      Minus: "-", Equal: "=", BracketLeft: "[", BracketRight: "]", Backslash: "\\",
+      Semicolon: ";", Quote: "'", Comma: ",", Period: ".", Slash: "/", Backquote: "`",
+    };
+    key = named[code] || "";
+  }
+  if (!key) return "";
+  parts.push(key);
+  return parts.join("+");
+}
+
+// Turn a text input into a hotkey recorder: press the combination, Backspace
+// or Delete alone clears it.
+function makeHotkeyRecorder(input) {
+  input.readOnly = true;
+  input.addEventListener("keydown", (event) => {
+    if (event.key === "Tab" && !event.ctrlKey && !event.altKey) return;
+    if (event.key === "Escape" || (event.key === "Enter" && !event.ctrlKey && !event.altKey && !event.shiftKey)) return;
+    event.preventDefault();
+    event.stopPropagation();
+    if ((event.key === "Backspace" || event.key === "Delete") && !event.ctrlKey && !event.altKey && !event.shiftKey) {
+      input.value = "";
+      return;
+    }
+    const accelerator = acceleratorFromEvent(event);
+    if (accelerator) input.value = accelerator;
+  });
+}
+
+function openBindingEditor(match, x, y) {
+  const existing = bindingsById.get(match.id);
+  contextTarget = match;
+  contextMenu.replaceChildren();
+  const form = document.createElement("form");
+  form.className = "binding-form";
+  const heading = document.createElement("strong");
+  heading.textContent = `「${match.title}」`;
+  const alias = document.createElement("input");
+  alias.type = "text";
+  alias.placeholder = "别名，如 vs";
+  alias.spellcheck = false;
+  alias.value = existing?.alias || "";
+  const hotkey = document.createElement("input");
+  hotkey.type = "text";
+  hotkey.placeholder = "点此后按下快捷键（可留空）";
+  hotkey.value = existing?.hotkey || "";
+  makeHotkeyRecorder(hotkey);
+  const note = document.createElement("span");
+  note.className = "binding-note";
+  note.textContent = "别名在搜索框输入即命中；快捷键全局生效。两项都留空即移除。";
+  const actions = document.createElement("div");
+  actions.className = "binding-actions";
+  const cancel = document.createElement("button");
+  cancel.type = "button";
+  cancel.className = "soft-button";
+  cancel.textContent = "取消";
+  cancel.addEventListener("click", () => {
+    closeContextMenu();
+    query.focus();
+  });
+  const save = document.createElement("button");
+  save.type = "submit";
+  save.className = "soft-button";
+  save.textContent = "保存";
+  actions.append(cancel, save);
+  form.append(heading, alias, hotkey, note, actions);
+  form.addEventListener("keydown", (event) => {
+    if (event.key === "Escape") {
+      event.preventDefault();
+      event.stopPropagation();
+      closeContextMenu();
+      query.focus();
+    }
+  });
+  form.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    try {
+      const result = await api.setBinding(match.id, alias.value.trim(), hotkey.value.trim());
+      if (!result || !result.ok) {
+        note.textContent = (result && result.message) || "保存失败";
+        note.classList.add("is-error");
+        return;
+      }
+      setBindings(result.bindings);
+      closeContextMenu();
+      showToast(result.message);
+      query.focus();
+      if (query.value) runSearch();
+    } catch (error) {
+      note.textContent = error.message || String(error);
+      note.classList.add("is-error");
+    }
+  });
+  contextMenu.append(form);
+  placeContextMenu(x, y);
+  alias.focus();
+}
+
 function buildContextItems(match) {
   const items = [];
+  if (isClipboardRow(match)) {
+    items.push({ action: "open", label: "粘贴" });
+    items.push({ action: "clipboard-copy", label: "仅复制" });
+    items.push({ action: "clipboard-delete", label: "删除此条" });
+    items.push({ separator: true });
+    items.push({ action: "clipboard-clear", label: "清空全部历史…" });
+    return items;
+  }
   // Window rows: a transient hwnd cannot be pinned to the home page.
   if (isWindowRow(match)) {
     if (match.action === "focus-window") {
@@ -870,10 +1178,18 @@ function buildContextItems(match) {
     items.push({ separator: true });
   }
   items.push({ action: "pin", label: match.pinned ? "取消固定" : "固定到主页" });
+  if (canBindMatch(match)) {
+    const bound = bindingsById.get(match.id);
+    items.push({ action: "bind", label: bound ? "修改别名/快捷键…" : "设置别名/快捷键…" });
+  }
   return items;
 }
 
-async function handleContextAction(match, action) {
+async function handleContextAction(match, action, position) {
+  if (action === "bind") {
+    openBindingEditor(match, position?.x ?? 40, position?.y ?? 40);
+    return;
+  }
   if (action === "pin") {
     try {
       const nextHome = await api.pinMatch(match.id, !match.pinned);
@@ -884,6 +1200,21 @@ async function handleContextAction(match, action) {
       } else {
         showEmptyHome();
       }
+    } catch (error) {
+      showToast(error.message || String(error));
+    }
+    return;
+  }
+  if (isClipboardRow(match)) {
+    if (action === "open") {
+      await executeMatch(match);
+      return;
+    }
+    try {
+      const result = await api.itemAction(match.id, action);
+      if (handleRemovedResult(result)) return;
+      if (result && result.message) showToast(result.message);
+      if (result && result.refresh) runSearch();
     } catch (error) {
       showToast(error.message || String(error));
     }
@@ -919,14 +1250,10 @@ async function handleContextAction(match, action) {
 }
 
 function openContextMenu(match, x, y) {
-  // builtin / file-status / info rows have no menu.
-  if (
-    !match ||
-    (match.kind !== "app" && match.kind !== "plugin" && match.kind !== "file" && !isWindowRow(match))
-  ) {
-    return;
-  }
+  // Status rows have no menu; other builtins only offer pin and alias.
+  if (!match) return;
   if (isStatusRow(match)) return;
+  if (match.kind === "builtin" && !canBindMatch(match) && !isWindowRow(match) && !isClipboardRow(match)) return;
   contextTarget = match;
   contextMenu.replaceChildren();
   buildContextItems(match).forEach((entry) => {
@@ -944,12 +1271,17 @@ function openContextMenu(match, x, y) {
     button.textContent = entry.label;
     button.addEventListener("click", async () => {
       const target = contextTarget;
+      const rect = contextMenu.getBoundingClientRect();
       closeContextMenu();
       if (!target) return;
-      await handleContextAction(target, entry.action);
+      await handleContextAction(target, entry.action, { x: rect.left, y: rect.top });
     });
     contextMenu.append(button);
   });
+  placeContextMenu(x, y);
+}
+
+function placeContextMenu(x, y) {
   contextMenu.hidden = false;
   const margin = 6;
   const menuRect = contextMenu.getBoundingClientRect();
@@ -1006,6 +1338,7 @@ document.addEventListener("mousedown", (event) => {
 window.addEventListener("blur", () => {
   // Stop polling when the window loses focus (it will be hidden shortly).
   clearFilePoll();
+  caretAtEndOnFocus = false;
 });
 
 /* ---------- toast ---------- */
@@ -1182,6 +1515,10 @@ query.addEventListener("keydown", (event) => {
   } else if (event.key === "ArrowUp") {
     event.preventDefault();
     selectBy(-1);
+  } else if (event.key === "Delete" && event.shiftKey && isClipboardRow(matches[selected])) {
+    // Shift+Delete removes the selected clipboard record.
+    event.preventDefault();
+    void handleContextAction(matches[selected], "clipboard-delete");
   } else if (event.key === "Enter") {
     event.preventDefault();
     activate(selected);
@@ -1687,6 +2024,228 @@ function renderCustomItems() {
   }
 }
 
+/* ---------- editable settings lists (quick phrases, web shortcuts) ---------- */
+// A small form + list editor saved through updateSettings. `fields` maps item
+// keys to input elements; `describe` returns the row's title/badge/detail.
+function createListEditor({ key, form, fields, saveButton, cancelButton, list, empty, count, unit, addLabel, describe, validate }) {
+  if (!form || !list) return { render() {} };
+  let items = [];
+  let editingId = null;
+  const status = () => document.querySelector("#settings-status");
+  const resetForm = () => {
+    editingId = null;
+    for (const input of Object.values(fields)) input.value = "";
+    saveButton.textContent = addLabel;
+    cancelButton.hidden = true;
+  };
+  const persist = async (next, message) => {
+    try {
+      const saved = await api.updateSettings({ [key]: next });
+      items = saved[key] || [];
+      render(items);
+      status().textContent = message;
+      return true;
+    } catch (error) {
+      status().textContent = error.message || String(error);
+      return false;
+    }
+  };
+  function render(next) {
+    items = next || [];
+    list.replaceChildren();
+    count.textContent = `${items.length} ${unit}`;
+    empty.hidden = items.length > 0;
+    for (const item of items) {
+      const { title, badge, detail } = describe(item);
+      const row = document.createElement("div");
+      row.className = "custom-item";
+      row.setAttribute("role", "listitem");
+      const info = document.createElement("div");
+      info.className = "custom-item-info";
+      const head = document.createElement("div");
+      head.className = "custom-item-title";
+      const name = document.createElement("strong");
+      name.textContent = title;
+      head.append(name);
+      if (badge) {
+        const tag = document.createElement("span");
+        tag.className = "custom-item-badge";
+        tag.textContent = badge;
+        head.append(tag);
+      }
+      const line = document.createElement("div");
+      line.className = "custom-item-path";
+      line.textContent = detail;
+      line.title = detail;
+      info.append(head, line);
+      const actions = document.createElement("div");
+      actions.className = "custom-item-actions";
+      const edit = document.createElement("button");
+      edit.type = "button";
+      edit.className = "custom-item-remove";
+      edit.textContent = "编辑";
+      edit.addEventListener("click", () => {
+        editingId = item.id;
+        for (const [field, input] of Object.entries(fields)) input.value = item[field] ?? "";
+        saveButton.textContent = "保存修改";
+        cancelButton.hidden = false;
+        Object.values(fields)[0].focus();
+      });
+      const remove = document.createElement("button");
+      remove.type = "button";
+      remove.className = "custom-item-remove";
+      remove.textContent = "删除";
+      remove.addEventListener("click", () => {
+        if (editingId === item.id) resetForm();
+        void persist(items.filter((other) => other.id !== item.id), `已删除：${title}`);
+      });
+      actions.append(edit, remove);
+      row.append(info, actions);
+      list.append(row);
+    }
+  }
+  cancelButton.addEventListener("click", resetForm);
+  form.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    const draft = {};
+    for (const [field, input] of Object.entries(fields)) draft[field] = input.value;
+    const problem = validate(draft, items, editingId);
+    if (problem) {
+      status().textContent = problem;
+      return;
+    }
+    const next = editingId
+      ? items.map((item) => (item.id === editingId ? { ...item, ...draft } : item))
+      : [...items, { id: `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 7)}`, ...draft }];
+    if (await persist(next, editingId ? "已保存修改" : "已添加")) resetForm();
+  });
+  return { render };
+}
+
+const phraseEditor = createListEditor({
+  key: "quickPhrases",
+  form: document.querySelector("#phrase-form"),
+  fields: {
+    abbr: document.querySelector("#phrase-abbr"),
+    title: document.querySelector("#phrase-title"),
+    content: document.querySelector("#phrase-content"),
+  },
+  saveButton: document.querySelector("#phrase-save"),
+  cancelButton: document.querySelector("#phrase-cancel"),
+  list: document.querySelector("#phrase-list"),
+  empty: document.querySelector("#phrase-empty"),
+  count: document.querySelector("#phrase-count"),
+  unit: "条",
+  addLabel: "添加短语",
+  describe: (item) => ({
+    title: item.title || item.abbr,
+    badge: item.abbr,
+    detail: item.content.replace(/\s+/g, " "),
+  }),
+  validate: (draft, items, editingId) => {
+    draft.abbr = draft.abbr.trim().replace(/\s+/g, "");
+    draft.title = draft.title.trim();
+    if (!draft.content.trim()) return "请填写短语内容";
+    if (!draft.abbr && !draft.title) return "缩写和标题至少填一个";
+    const clash = draft.abbr && items.find(
+      (item) => item.id !== editingId && item.abbr.toLowerCase() === draft.abbr.toLowerCase(),
+    );
+    return clash ? `缩写「${draft.abbr}」已被「${clash.title || clash.abbr}」使用` : "";
+  },
+});
+
+const webEditor = createListEditor({
+  key: "webShortcuts",
+  form: document.querySelector("#web-form"),
+  fields: {
+    keyword: document.querySelector("#web-keyword"),
+    title: document.querySelector("#web-title"),
+    url: document.querySelector("#web-url"),
+  },
+  saveButton: document.querySelector("#web-save"),
+  cancelButton: document.querySelector("#web-cancel"),
+  list: document.querySelector("#web-list"),
+  empty: document.querySelector("#web-empty"),
+  count: document.querySelector("#web-count"),
+  unit: "个",
+  addLabel: "添加",
+  describe: (item) => ({ title: item.title, badge: item.keyword, detail: item.url }),
+  validate: (draft, items, editingId) => {
+    draft.keyword = draft.keyword.trim().replace(/\s+/g, "");
+    draft.title = draft.title.trim() || draft.keyword;
+    draft.url = draft.url.trim();
+    if (!draft.keyword) return "请填写关键字";
+    if (!/^https?:\/\/\S+$/i.test(draft.url)) return "网址需以 http:// 或 https:// 开头，用 {query} 表示搜索词";
+    const clash = items.find(
+      (item) => item.id !== editingId && item.keyword.toLowerCase() === draft.keyword.toLowerCase(),
+    );
+    return clash ? `关键字「${draft.keyword}」已被「${clash.title}」使用` : "";
+  },
+});
+
+document.querySelector("#web-reset")?.addEventListener("click", async () => {
+  if (!window.confirm("恢复内置的网页快开列表？你添加或修改的条目会被替换。")) return;
+  try {
+    const saved = await api.updateSettings({ resetWebShortcuts: true });
+    webEditor.render(saved.webShortcuts);
+    document.querySelector("#settings-status").textContent = "已恢复默认网页快开";
+  } catch (error) {
+    document.querySelector("#settings-status").textContent = error.message || String(error);
+  }
+});
+
+function renderBindingList(list, failed = []) {
+  setBindings(list);
+  const container = document.querySelector("#binding-list");
+  if (!container) return;
+  const items = list || [];
+  container.replaceChildren();
+  document.querySelector("#binding-count").textContent = `${items.length} 个`;
+  document.querySelector("#binding-empty").hidden = items.length > 0;
+  for (const binding of items) {
+    const row = document.createElement("div");
+    row.className = "custom-item";
+    row.setAttribute("role", "listitem");
+    const info = document.createElement("div");
+    info.className = "custom-item-info";
+    const head = document.createElement("div");
+    head.className = "custom-item-title";
+    const name = document.createElement("strong");
+    name.textContent = binding.target.title;
+    head.append(name);
+    for (const label of [binding.alias && `别名 ${binding.alias}`, binding.hotkey]) {
+      if (!label) continue;
+      const tag = document.createElement("span");
+      tag.className = "custom-item-badge";
+      tag.textContent = label;
+      head.append(tag);
+    }
+    const line = document.createElement("div");
+    line.className = "custom-item-path";
+    line.textContent = failed.includes(binding.hotkey)
+      ? `快捷键注册失败（可能被占用） · ${binding.target.subtitle}`
+      : binding.target.subtitle;
+    info.append(head, line);
+    const remove = document.createElement("button");
+    remove.type = "button";
+    remove.className = "custom-item-remove";
+    remove.textContent = "删除";
+    remove.addEventListener("click", async () => {
+      const status = document.querySelector("#settings-status");
+      try {
+        const result = await api.setBinding(binding.id, "", "");
+        if (!result.ok) throw new Error(result.message || "删除失败");
+        renderBindingList(result.bindings, failed);
+        status.textContent = `已删除：${binding.target.title}`;
+      } catch (error) {
+        status.textContent = error.message || String(error);
+      }
+    });
+    row.append(info, remove);
+    container.append(row);
+  }
+}
+
 async function loadCustomItems() {
   if (!api || typeof api.listCustomItems !== "function") return;
   try {
@@ -1735,6 +2294,17 @@ async function openSettings(page = "settings") {
   document.querySelector("#process-blacklist").value = settings.processBlacklist.join("\n");
   document.querySelector("#record-quality").value = settings.recordQuality || "high";
   document.querySelector("#ffmpeg-path").value = settings.ffmpegPath || "";
+  document.querySelector("#clipboard-enabled").checked = settings.clipboardEnabled !== false;
+  document.querySelector("#clipboard-hotkey").value = settings.clipboardHotkey || "";
+  document.querySelector("#plain-text-hotkey").value = settings.plainTextPasteHotkey || "";
+  document.querySelector("#super-panel-hotkey").value = settings.superPanelHotkey || "";
+  document.querySelector("#right-long-press").checked = settings.rightLongPressSuperPanel === true;
+  updateClipboardBadge(settings);
+  updatePlainTextBadge(settings);
+  updateSuperPanelBadge(settings);
+  phraseEditor.render(settings.quickPhrases);
+  webEditor.render(settings.webShortcuts);
+  renderBindingList(settings.shortcutBindings, settings.failedBindingHotkeys);
   const hotkeyState = document.querySelector("#hotkey-state");
   hotkeyState.textContent = settings.registeredHotkey
     ? `快捷键已启用 · ${settings.registeredHotkey}`
@@ -1786,6 +2356,15 @@ document.querySelector("#open-settings").addEventListener("click", () => {
 
 document.querySelector("#settings-back").addEventListener("click", closeSettings);
 
+document.querySelector("#clear-clipboard")?.addEventListener("click", async () => {
+  try {
+    const cleared = await api.clearClipboardHistory();
+    if (cleared) document.querySelector("#settings-status").textContent = "剪贴板历史已清空";
+  } catch (error) {
+    document.querySelector("#settings-status").textContent = error.message || String(error);
+  }
+});
+
 /* ---------- settings: every field applies as soon as it changes ---------- */
 function updateHotkeyBadges(saved) {
   const hotkeyState = document.querySelector("#hotkey-state");
@@ -1803,6 +2382,54 @@ function updateHotkeyBadges(saved) {
     ? `置顶快捷键已启用 · ${saved.registeredTopmostHotkey}`
     : "置顶快捷键注册失败";
   topmostHotkeyState.className = `health-badge ${saved.registeredTopmostHotkey ? "ok" : "warn"}`;
+  updateClipboardBadge(saved);
+  updatePlainTextBadge(saved);
+  updateSuperPanelBadge(saved);
+}
+
+function updateSuperPanelBadge(saved) {
+  const badge = document.querySelector("#super-panel-hotkey-state");
+  if (!badge) return;
+  if (!saved.superPanelHotkey) {
+    badge.textContent = "超级面板未绑定快捷键";
+    badge.className = "health-badge";
+    return;
+  }
+  badge.textContent = saved.registeredSuperPanelHotkey
+    ? `超级面板快捷键已启用 · ${saved.registeredSuperPanelHotkey}`
+    : "超级面板快捷键注册失败（可能被占用或输入服务未就绪）";
+  badge.className = `health-badge ${saved.registeredSuperPanelHotkey ? "ok" : "warn"}`;
+}
+
+function updatePlainTextBadge(saved) {
+  const badge = document.querySelector("#plain-text-hotkey-state");
+  if (!badge) return;
+  if (!saved.plainTextPasteHotkey) {
+    badge.textContent = "未绑定快捷键 · 输入“粘贴为纯文本”使用";
+    badge.className = "health-badge";
+    return;
+  }
+  badge.textContent = saved.registeredPlainTextHotkey
+    ? `纯文本粘贴快捷键已启用 · ${saved.registeredPlainTextHotkey}`
+    : "纯文本粘贴快捷键注册失败（可能被其他程序占用）";
+  badge.className = `health-badge ${saved.registeredPlainTextHotkey ? "ok" : "warn"}`;
+}
+
+function updateClipboardBadge(saved) {
+  const badge = document.querySelector("#clipboard-hotkey-state");
+  if (!badge) return;
+  if (!saved.clipboardEnabled) {
+    badge.textContent = "剪贴板历史已关闭";
+    badge.className = "health-badge";
+  } else if (!saved.clipboardHotkey) {
+    badge.textContent = "未设置快捷键 · 输入“剪贴板 ”打开";
+    badge.className = "health-badge";
+  } else {
+    badge.textContent = saved.registeredClipboardHotkey
+      ? `剪贴板快捷键已启用 · ${saved.registeredClipboardHotkey}`
+      : "剪贴板快捷键注册失败（可能被其他程序占用）";
+    badge.className = `health-badge ${saved.registeredClipboardHotkey ? "ok" : "warn"}`;
+  }
 }
 
 async function applySettingChange(patch) {
@@ -1819,7 +2446,13 @@ async function applySettingChange(patch) {
     document.querySelector("#translation-enabled").checked = saved.translationEnabled;
     document.querySelector("#record-quality").value = saved.recordQuality || "high";
     document.querySelector("#ffmpeg-path").value = saved.ffmpegPath || "";
-    status.textContent = "已自动保存";
+    document.querySelector("#clipboard-enabled").checked = saved.clipboardEnabled !== false;
+    document.querySelector("#clipboard-hotkey").value = saved.clipboardHotkey || "";
+    document.querySelector("#plain-text-hotkey").value = saved.plainTextPasteHotkey || "";
+    document.querySelector("#super-panel-hotkey").value = saved.superPanelHotkey || "";
+    document.querySelector("#right-long-press").checked = saved.rightLongPressSuperPanel === true;
+    // On a conflict nothing was saved and the fields above show the old values.
+    status.textContent = saved.hotkeyConflict ? `未保存：${saved.hotkeyConflict}` : "已自动保存";
   } catch (error) {
     status.textContent = error.message || String(error);
   }
@@ -1837,6 +2470,11 @@ const settingFields = [
   ["#translation-key", (el) => ({ translation: { apiKey: el.value } })],
   ["#record-quality", (el) => ({ recordQuality: el.value })],
   ["#ffmpeg-path", (el) => ({ ffmpegPath: el.value })],
+  ["#clipboard-enabled", (el) => ({ clipboardEnabled: el.checked })],
+  ["#clipboard-hotkey", (el) => ({ clipboardHotkey: el.value })],
+  ["#plain-text-hotkey", (el) => ({ plainTextPasteHotkey: el.value })],
+  ["#super-panel-hotkey", (el) => ({ superPanelHotkey: el.value })],
+  ["#right-long-press", (el) => ({ rightLongPressSuperPanel: el.checked })],
   [
     "#process-blacklist",
     (el) => ({
@@ -1853,7 +2491,7 @@ for (const [selector, toPatch] of settingFields) {
   // blur or Enter, so a half-typed hotkey is never registered.
   element?.addEventListener("change", () => void applySettingChange(toPatch(element)));
 }
-for (const selector of ["#hotkey", "#screenshot-hotkey", "#translation-endpoint", "#translation-key", "#long-press", "#ffmpeg-path"]) {
+for (const selector of ["#hotkey", "#screenshot-hotkey", "#topmost-hotkey", "#clipboard-hotkey", "#plain-text-hotkey", "#super-panel-hotkey", "#translation-endpoint", "#translation-key", "#long-press", "#ffmpeg-path"]) {
   document.querySelector(selector)?.addEventListener("keydown", (event) => {
     if (event.key === "Enter") event.currentTarget.blur();
   });
@@ -2161,11 +2799,16 @@ if (openReleaseButton) {
 // front), so wait a frame and, if the document has no focus yet, focus again
 // on the next window focus event.
 let pendingWindowFocus = null;
+let caretAtEndOnFocus = false;
 function focusQuery() {
   const apply = () => {
     if (!settingsPanel.hidden) return;
     query.focus();
-    query.select();
+    if (caretAtEndOnFocus) {
+      query.setSelectionRange(query.value.length, query.value.length);
+    } else {
+      query.select();
+    }
   };
   if (pendingWindowFocus) {
     window.removeEventListener("focus", pendingWindowFocus);
@@ -2184,6 +2827,7 @@ function focusQuery() {
 api.onFocus((point) => {
   if (!settingsPanel.hidden) return;
   closeContextMenu();
+  void api.getSettings().then((settings) => setBindings(settings.shortcutBindings)).catch(() => undefined);
   // The main process passes the current cursor point in screen coordinates.
   // Seeding the baseline here means the first real mouse movement can select a
   // row, while synthetic moves caused by showing/moving the window cannot.
@@ -2210,9 +2854,26 @@ api.onFocus((point) => {
     runSearch({ type: "text", data: query.value }, true);
     return;
   }
+  // An empty box re-reads the home page so actions for a fresh copy appear
+  // (and stale ones go away). Other views stay as they were.
+  if (!query.value && fileTagPaths.length === 0) {
+    runSearch();
+    return;
+  }
   // Do not re-run the search on every focus; the existing view stays.
 });
 api.onOpenSettings((page) => openSettings(page));
+// The clipboard hotkey opens the launcher straight into clipboard mode.
+api.onSetQuery((text) => {
+  if (!settingsPanel.hidden) closeSettings();
+  clearFileTags();
+  query.value = text;
+  // The focus that follows the summon must not select the prefix, or typing
+  // would replace it.
+  caretAtEndOnFocus = true;
+  runSearch();
+  focusQuery();
+});
 api.onIndexUpdated(() => {
   if (!launcher.hidden) runSearch();
 });
