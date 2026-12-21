@@ -1124,9 +1124,31 @@ function clearFileTags() {
 }
 
 /* ---------- input & keyboard ---------- */
+// Typing faster than a search completes would queue one main-process search
+// per keystroke. Keep one in flight and run only the latest text after it.
+let typedSearchRunning = false;
+let typedSearchPending = false;
+async function runTypedSearch() {
+  if (typedSearchRunning) {
+    typedSearchPending = true;
+    // Invalidate the in-flight result: it is for older text.
+    searchToken += 1;
+    return;
+  }
+  typedSearchRunning = true;
+  try {
+    await runSearch();
+  } finally {
+    typedSearchRunning = false;
+  }
+  if (typedSearchPending) {
+    typedSearchPending = false;
+    void runTypedSearch();
+  }
+}
 query.addEventListener("input", () => {
   closeContextMenu();
-  runSearch();
+  void runTypedSearch();
 });
 
 // Pasting files copied in Explorer shows them as file tags in the search bar

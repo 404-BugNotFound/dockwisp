@@ -45,7 +45,7 @@ import {
   SearchInput,
   SearchMatch,
 } from "../core/types";
-import { buildApplicationIndex } from "./app-index";
+import { buildApplicationIndex, buildApplicationIndexAsync } from "./app-index";
 import { watchAppIndexRoots } from "./app-index-watcher";
 import { hasPeIcon, loadIcoFile, loadPeIcon } from "./exe-icon";
 import { englishTranslateScore, matchBuiltinFeatures } from "../core/builtin-features";
@@ -56,7 +56,12 @@ import {
   resolveKnownFolderPath,
   shellAppTarget,
 } from "../core/start-apps";
-import { loadCachedStartApps, openShellApp, refreshStartApps } from "./start-apps";
+import {
+  loadCachedStartApps,
+  openShellApp,
+  refreshStartApps,
+  type ResolvedStartApp,
+} from "./start-apps";
 import { registerUpdater } from "./updater";
 import { diagLog } from "./diag-log";
 import { HostsController } from "./hosts-controller";
@@ -926,6 +931,15 @@ function sha1(value: string): string {
 
 const iconCache = new Map<string, string>();
 
+/** launcher:search stages slower than this are written to logs/search.log. */
+const SLOW_SEARCH_LOG_MS = 150;
+/** Delay before the startup Get-StartApps run, so first searches are not contended. */
+const START_APPS_STARTUP_DELAY_MS = 15_000;
+/** Minimum gap between Start Apps re-enumerations triggered by Start Menu changes. */
+const START_APPS_MIN_INTERVAL_MS = 60_000;
+/** Main-thread stall probe: tick interval and the stall length worth logging. */
+const MAIN_STALL_PROBE_MS = 250;
+const MAIN_STALL_LOG_MS = 200;
 const SCREENSHOT_ICON_URL =
   "data:image/svg+xml," +
   encodeURIComponent(
@@ -1432,6 +1446,17 @@ void app.whenReady().then(async () => {
     .find((item) => item.startsWith("--capture-settings="))
     ?.slice(19);
   const systemIconsReady = warmSystemIcons();
+  // Main-thread stalls freeze search input whatever their cause; log the long
+  // ones so a reported hitch can be matched to what ran at that moment.
+  if (!smokeTest && !ocrSmokeTestPath) {
+    let lastTick = Date.now();
+    setInterval(() => {
+      const now = Date.now();
+      const stall = now - lastTick - MAIN_STALL_PROBE_MS;
+      lastTick = now;
+      if (stall > MAIN_STALL_LOG_MS) diagLog("search", `main thread stalled ${stall} ms`);
+    }, MAIN_STALL_PROBE_MS).unref();
+  }
   const settingsStore = new SettingsStore(app.getPath("userData"));
   getLauncherPosition = () => settingsStore.get().launcherPosition ?? undefined;
   const userPluginRoot = path.join(app.getPath("userData"), "plugins");
@@ -1449,6 +1474,12 @@ void app.whenReady().then(async () => {
   let startApps = loadCachedStartApps(startAppsCache);
   const rebuildApplications = (): AppEntry[] =>
     buildApplicationIndex(
+      settingsStore.get().customLaunchItems,
+      pinnedAppPaths(settingsStore.get().pinnedMatches),
+      startApps,
+    );
+  const rebuildApplicationsAsync = (): Promise<AppEntry[]> =>
+    buildApplicationIndexAsync(
       settingsStore.get().customLaunchItems,
       pinnedAppPaths(settingsStore.get().pinnedMatches),
       startApps,
@@ -1716,54 +1747,99 @@ void app.whenReady().then(async () => {
     for (const match of matches) lastMatches.set(match.id, match);
   };
 
-  /** Rebuild the in-memory app index after an external install/uninstall. */
-  const refreshApplications = (): void => {
-    applications = rebuildApplications();
-    launcher?.webContents.send("launcher:index-updated");
-  };
-  if (!smokeTest && !ocrSmokeTestPath) {
-    void refreshStartApps(startAppsCache)
-      .then((fresh) => {
-        startApps = fresh;
-        refreshApplications();
-      })
-      .catch(() => {});
-  }
-
-  // New installs drop shortcuts into the Start Menu / desktop: rescan those
-  // right away, then re-enumerate Start Apps (localized names, UWP entries).
-  // Only one Start Apps enumeration runs at a time; a change during a run
-  // queues exactly one follow-up.
-  let startAppsRefreshing = false;
-  let startAppsRefreshQueued = false;
-  const refreshStartAppsInBackground = (): void => {
-    if (startAppsRefreshing) {
-      startAppsRefreshQueued = true;
-      return;
+  /**
+   * Rebuild the in-memory app index after an external install/uninstall. The
+   * folder walk is asynchronous; overlapping requests share one rebuild and a
+   * request made during a rebuild queues exactly one more.
+   */
+  let applicationsRebuild: Promise<void> | null = null;
+  let applicationsRebuildQueued = false;
+  const refreshApplications = (): Promise<void> => {
+    if (applicationsRebuild) {
+      applicationsRebuildQueued = true;
+      return applicationsRebuild;
     }
-    startAppsRefreshing = true;
-    void refreshStartApps(startAppsCache)
+    const started = Date.now();
+    applicationsRebuild = rebuildApplicationsAsync()
       .then((fresh) => {
-        if (fresh.length > 0) startApps = fresh;
-        refreshApplications();
+        applications = fresh;
+        const elapsed = Date.now() - started;
+        if (elapsed > SLOW_SEARCH_LOG_MS) {
+          diagLog("search", `app index rebuilt in ${elapsed} ms (${fresh.length} entries)`);
+        }
+        launcher?.webContents.send("launcher:index-updated");
       })
       .catch(() => {})
       .finally(() => {
-        startAppsRefreshing = false;
-        if (startAppsRefreshQueued) {
-          startAppsRefreshQueued = false;
-          refreshStartAppsInBackground();
+        applicationsRebuild = null;
+        if (applicationsRebuildQueued) {
+          applicationsRebuildQueued = false;
+          void refreshApplications();
         }
       });
+    return applicationsRebuild;
+  };
+  const sameStartApps = (left: ResolvedStartApp[], right: ResolvedStartApp[]): boolean =>
+    JSON.stringify(left) === JSON.stringify(right);
+  if (!smokeTest && !ocrSmokeTestPath) {
+    // PowerShell Get-StartApps takes seconds of CPU; let the first launcher
+    // searches run before it starts. The cached list is already loaded.
+    setTimeout(() => {
+      void refreshStartApps(startAppsCache)
+        .then((fresh) => {
+          if (fresh.length === 0 || sameStartApps(fresh, startApps)) return;
+          startApps = fresh;
+          void refreshApplications();
+        })
+        .catch(() => {});
+    }, START_APPS_STARTUP_DELAY_MS);
+  }
+
+  // New installs drop shortcuts into the Start Menu / desktop: rescan those
+  // right away, then re-enumerate Start Apps (localized names, UWP entries)
+  // when a Start Menu folder changed. Enumerations run one at a time, at most
+  // once per START_APPS_MIN_INTERVAL_MS; requests in between collapse into one.
+  let startAppsRefreshing = false;
+  let startAppsRefreshTimer: NodeJS.Timeout | null = null;
+  let lastStartAppsRefresh = 0;
+  const refreshStartAppsInBackground = (): void => {
+    if (startAppsRefreshTimer) return;
+    const wait = Math.max(
+      0,
+      lastStartAppsRefresh + START_APPS_MIN_INTERVAL_MS - Date.now(),
+      startAppsRefreshing ? START_APPS_MIN_INTERVAL_MS : 0,
+    );
+    startAppsRefreshTimer = setTimeout(() => {
+      startAppsRefreshTimer = null;
+      if (startAppsRefreshing) {
+        refreshStartAppsInBackground();
+        return;
+      }
+      startAppsRefreshing = true;
+      void refreshStartApps(startAppsCache)
+        .then((fresh) => {
+          if (fresh.length === 0 || sameStartApps(fresh, startApps)) return;
+          startApps = fresh;
+          void refreshApplications();
+        })
+        .catch(() => {})
+        .finally(() => {
+          startAppsRefreshing = false;
+          lastStartAppsRefresh = Date.now();
+        });
+    }, wait);
   };
   const stopAppIndexWatch =
     !smokeTest && !ocrSmokeTestPath && process.platform === "win32"
-      ? watchAppIndexRoots(() => {
-          refreshApplications();
-          refreshStartAppsInBackground();
+      ? watchAppIndexRoots((change) => {
+          void refreshApplications();
+          if (change.startMenu) refreshStartAppsInBackground();
         })
       : () => undefined;
-  app.on("will-quit", () => stopAppIndexWatch());
+  app.on("will-quit", () => {
+    stopAppIndexWatch();
+    if (startAppsRefreshTimer) clearTimeout(startAppsRefreshTimer);
+  });
 
   /**
    * A stale result (for example an app uninstalled while Dockwisp was running)
@@ -2169,7 +2245,9 @@ void app.whenReady().then(async () => {
   });
 
   ipcMain.handle("launcher:search", async (_event, rawInput: unknown) => {
+    const searchStarted = Date.now();
     await systemIconsReady;
+    const iconsWaitMs = Date.now() - searchStarted;
     const input = normalizeInput(rawInput);
     // File-search mode: text prefixed with "文件 " or "file ".
     if (input.type === "text") {
@@ -2360,13 +2438,24 @@ void app.whenReady().then(async () => {
     );
     const pinnedIds = new Set(settingsStore.get().pinnedMatches.map((item) => item.id));
     // searchApps already flags + boosts pinned apps so they survive its slice.
+    let stageStarted = Date.now();
+    const stages: string[] = [];
+    const stage = (name: string): void => {
+      const now = Date.now();
+      stages.push(`${name}=${now - stageStarted}`);
+      stageStarted = now;
+    };
     const pluginMatches = searchCommands(commands, input, 30);
+    stage("plugins");
     const appMatches =
       input.type === "text"
         ? searchApps(applications, input.data, { limit: 60, pinnedPaths })
         : [];
+    stage("apps");
     const tools = await toolMatches(input, currency);
+    stage("tools");
     const builtins = builtinMatches(input);
+    stage("builtins");
     // A built-in system command (for example 资源监视器) supersedes an indexed
     // Start Menu app of the same name or a known alias (文件资源管理器 for
     // 资源管理器), so the tool is listed once, with the built-in icon and
@@ -2413,7 +2502,18 @@ void app.whenReady().then(async () => {
         left.title.localeCompare(right.title),
     );
     rememberMatches(matches);
-    return serializeMatches(matches);
+    const serialized = await serializeMatches(matches);
+    stage("icons");
+    const totalMs = Date.now() - searchStarted;
+    if (totalMs > SLOW_SEARCH_LOG_MS) {
+      diagLog(
+        "search",
+        `slow search ${totalMs} ms (len=${input.type === "text" ? input.data.length : input.type}` +
+          ` waitIcons=${iconsWaitMs} ${stages.join(" ")} apps=${applications.length}` +
+          ` results=${matches.length}${applicationsRebuild ? " rebuilding" : ""})`,
+      );
+    }
+    return serialized;
   });
 
   ipcMain.handle("launcher:execute", async (_event, id: string) => {
@@ -2842,7 +2942,7 @@ void app.whenReady().then(async () => {
       nextPinned = nextPinned.filter((item) => item.id !== matchId);
     }
     settingsStore.update({ pinnedMatches: nextPinned });
-    applications = rebuildApplications();
+    await refreshApplications();
     return homeMatches();
   });
 
@@ -3022,8 +3122,10 @@ void app.whenReady().then(async () => {
     fileSearch.invalidate();
     return currentCustomItems();
   });
-  ipcMain.handle("launcher:refresh", () => {
-    refreshApplications();
+  ipcMain.handle("launcher:refresh", async () => {
+    await refreshApplications();
+    // A rebuild already running when the refresh arrived queues a fresh one.
+    while (applicationsRebuild) await applicationsRebuild;
     fileSearch.invalidate();
     void currency.refresh();
     registry.reload();

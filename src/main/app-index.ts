@@ -1,8 +1,9 @@
 import { createHash } from "node:crypto";
-import { existsSync, readdirSync, statSync } from "node:fs";
+import { existsSync, readdirSync, statSync, type Dirent } from "node:fs";
+import { readdir } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { shell } from "electron";
+import { shell, type ShortcutDetails } from "electron";
 import { buildSearchForms } from "../core/matcher";
 import {
   isShellAppPath,
@@ -18,13 +19,40 @@ function entryId(filePath: string): string {
   return createHash("sha1").update(filePath.toLowerCase()).digest("hex");
 }
 
+const MAX_SCANNED_ENTRIES = 25_000;
+const MAX_SCAN_DEPTH = 8;
+
+/** Index one launchable file from a directory listing. */
+function addLaunchable(
+  directory: string,
+  entry: Dirent,
+  source: AppEntry["source"],
+  result: Map<string, AppEntry>,
+): void {
+  if (!entry.isFile() || !LAUNCHABLE_EXTENSIONS.has(path.extname(entry.name).toLowerCase())) {
+    return;
+  }
+  const fullPath = path.join(directory, entry.name);
+  const key = fullPath.toLowerCase();
+  if (result.has(key)) return;
+  const name = path.basename(entry.name, path.extname(entry.name));
+  result.set(key, {
+    id: entryId(fullPath),
+    name,
+    path: fullPath,
+    source,
+    isApp: true,
+    ...buildSearchForms(name),
+  });
+}
+
 function scanDirectory(
   directory: string,
   source: AppEntry["source"],
   result: Map<string, AppEntry>,
   depth = 0,
 ): void {
-  if (depth > 8 || !existsSync(directory) || result.size >= 25_000) return;
+  if (depth > MAX_SCAN_DEPTH || !existsSync(directory) || result.size >= MAX_SCANNED_ENTRIES) return;
   let entries;
   try {
     entries = readdirSync(directory, { withFileTypes: true });
@@ -32,27 +60,62 @@ function scanDirectory(
     return;
   }
   for (const entry of entries) {
-    if (result.size >= 25_000) return;
-    const fullPath = path.join(directory, entry.name);
-    if (entry.isDirectory()) {
-      scanDirectory(fullPath, source, result, depth + 1);
-      continue;
-    }
-    if (!entry.isFile() || !LAUNCHABLE_EXTENSIONS.has(path.extname(entry.name).toLowerCase())) {
-      continue;
-    }
-    const key = fullPath.toLowerCase();
-    if (result.has(key)) continue;
-    const name = path.basename(entry.name, path.extname(entry.name));
-    result.set(key, {
-      id: entryId(fullPath),
-      name,
-      path: fullPath,
-      source,
-      isApp: true,
-      ...buildSearchForms(name),
-    });
+    if (result.size >= MAX_SCANNED_ENTRIES) return;
+    if (entry.isDirectory()) scanDirectory(path.join(directory, entry.name), source, result, depth + 1);
+    else addLaunchable(directory, entry, source, result);
   }
+}
+
+/**
+ * Same walk as scanDirectory, but each listing is read off the main thread, so
+ * a large desktop (thousands of project files) never blocks search input.
+ */
+async function scanDirectoryAsync(
+  directory: string,
+  source: AppEntry["source"],
+  result: Map<string, AppEntry>,
+  depth = 0,
+): Promise<void> {
+  if (depth > MAX_SCAN_DEPTH || result.size >= MAX_SCANNED_ENTRIES) return;
+  let entries;
+  try {
+    entries = await readdir(directory, { withFileTypes: true });
+  } catch {
+    return;
+  }
+  for (const entry of entries) {
+    if (result.size >= MAX_SCANNED_ENTRIES) return;
+    if (entry.isDirectory()) {
+      await scanDirectoryAsync(path.join(directory, entry.name), source, result, depth + 1);
+    } else {
+      addLaunchable(directory, entry, source, result);
+    }
+  }
+}
+
+// Shortcut targets keyed by path, invalidated by the file's mtime: an index
+// rebuild re-reads only shortcuts that changed since the previous one.
+const shortcutCache = new Map<string, { mtimeMs: number; link: ShortcutDetails | null }>();
+
+function readShortcutCached(filePath: string): ShortcutDetails | null {
+  const key = filePath.toLowerCase();
+  let mtimeMs: number;
+  try {
+    mtimeMs = statSync(filePath).mtimeMs;
+  } catch {
+    shortcutCache.delete(key);
+    return null;
+  }
+  const cached = shortcutCache.get(key);
+  if (cached && cached.mtimeMs === mtimeMs) return cached.link;
+  let link: ShortcutDetails | null;
+  try {
+    link = shell.readShortcutLink(filePath);
+  } catch {
+    link = null;
+  }
+  shortcutCache.set(key, { mtimeMs, link });
+  return link;
 }
 
 function addCustomItem(filePath: string, result: Map<string, AppEntry>): void {
@@ -91,12 +154,9 @@ function resolvedAppKey(entry: AppEntry): string {
   if (path.extname(entry.path).toLowerCase() !== ".lnk") {
     return path.resolve(entry.path).toLowerCase();
   }
-  try {
-    const target = shell.readShortcutLink(entry.path).target;
-    if (target) return path.resolve(target).toLowerCase();
-  } catch {
-    // Unreadable or non-file shortcuts (for example UWP entries) keep their path.
-  }
+  const target = readShortcutCached(entry.path)?.target;
+  if (target) return path.resolve(target).toLowerCase();
+  // Unreadable or non-file shortcuts (for example UWP entries) keep their path.
   return path.resolve(entry.path).toLowerCase();
 }
 
@@ -122,14 +182,11 @@ function mergeStartApps(
     existingNames.add(entry.name.toLowerCase());
     if (isShellAppPath(entry.path)) continue;
     if (path.extname(entry.path).toLowerCase() === ".lnk") {
-      try {
-        const link = shell.readShortcutLink(entry.path);
-        if (link.target) {
-          existingTargets.add(path.resolve(link.target).toLowerCase());
-          if (!pinned.has(key)) shortcutsByLink.set(linkIdentity(link.target, link.args), key);
-        }
-      } catch {
-        // Unreadable shortcuts cannot be matched by target.
+      // Unreadable shortcuts cannot be matched by target.
+      const link = readShortcutCached(entry.path);
+      if (link?.target) {
+        existingTargets.add(path.resolve(link.target).toLowerCase());
+        if (!pinned.has(key)) shortcutsByLink.set(linkIdentity(link.target, link.args), key);
       }
       continue;
     }
@@ -167,23 +224,52 @@ function mergeStartApps(
   }
 }
 
+/** The Start Menu and desktop folders buildApplicationIndex scans, in order. */
+function scanRoots(): Array<{ directory: string; source: AppEntry["source"] }> {
+  const roots: Array<{ directory: string; source: AppEntry["source"] }> = [];
+  const appData = process.env.APPDATA;
+  const programData = process.env.ProgramData;
+  if (appData) {
+    roots.push({ directory: path.join(appData, "Microsoft", "Windows", "Start Menu", "Programs"), source: "start-menu" });
+  }
+  if (programData) {
+    roots.push({ directory: path.join(programData, "Microsoft", "Windows", "Start Menu", "Programs"), source: "start-menu" });
+  }
+  roots.push({ directory: path.join(os.homedir(), "Desktop"), source: "desktop" });
+  roots.push({ directory: path.join(process.env.PUBLIC ?? "C:\\Users\\Public", "Desktop"), source: "desktop" });
+  return roots;
+}
+
 export function buildApplicationIndex(
   customItems: string[],
   pinnedPaths: string[] = [],
   startApps: ResolvedStartApp[] = [],
 ): AppEntry[] {
   const result = new Map<string, AppEntry>();
-  const appData = process.env.APPDATA;
-  const programData = process.env.ProgramData;
-  const userProfile = os.homedir();
-  if (appData) {
-    scanDirectory(path.join(appData, "Microsoft", "Windows", "Start Menu", "Programs"), "start-menu", result);
-  }
-  if (programData) {
-    scanDirectory(path.join(programData, "Microsoft", "Windows", "Start Menu", "Programs"), "start-menu", result);
-  }
-  scanDirectory(path.join(userProfile, "Desktop"), "desktop", result);
-  scanDirectory(path.join(process.env.PUBLIC ?? "C:\\Users\\Public", "Desktop"), "desktop", result);
+  for (const root of scanRoots()) scanDirectory(root.directory, root.source, result);
+  return finishApplicationIndex(result, customItems, pinnedPaths, startApps);
+}
+
+/**
+ * buildApplicationIndex for a running app: the folder walk is asynchronous, so
+ * rebuilding after an install does not stall the launcher's search IPC.
+ */
+export async function buildApplicationIndexAsync(
+  customItems: string[],
+  pinnedPaths: string[] = [],
+  startApps: ResolvedStartApp[] = [],
+): Promise<AppEntry[]> {
+  const result = new Map<string, AppEntry>();
+  for (const root of scanRoots()) await scanDirectoryAsync(root.directory, root.source, result);
+  return finishApplicationIndex(result, customItems, pinnedPaths, startApps);
+}
+
+function finishApplicationIndex(
+  result: Map<string, AppEntry>,
+  customItems: string[],
+  pinnedPaths: string[],
+  startApps: ResolvedStartApp[],
+): AppEntry[] {
   for (const item of customItems) addCustomItem(item, result);
   // Ensure pinned app/file paths are present even if removed from custom items.
   for (const item of pinnedPaths) {

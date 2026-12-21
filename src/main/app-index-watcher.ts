@@ -2,41 +2,84 @@ import { existsSync, watch, type FSWatcher } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
+export interface AppIndexWatchRoot {
+  path: string;
+  /** Start Menu folders also feed Get-StartApps; desktop folders do not. */
+  startMenu: boolean;
+}
+
+export interface AppIndexChange {
+  /** A Start Menu folder changed, so the Start Apps list may be stale too. */
+  startMenu: boolean;
+}
+
+// Shortcut / executable types the index picks up (see LAUNCHABLE_EXTENSIONS).
+const WATCHED_EXTENSIONS = new Set([".lnk", ".exe", ".url", ".appref-ms", ".msc", ".cpl"]);
+
 /** Folders whose shortcuts feed the app index (see buildApplicationIndex). */
-export function appIndexWatchRoots(): string[] {
-  const roots: string[] = [];
+export function appIndexWatchRoots(): AppIndexWatchRoot[] {
+  const roots: AppIndexWatchRoot[] = [];
   const appData = process.env.APPDATA;
   const programData = process.env.ProgramData;
-  if (appData) roots.push(path.join(appData, "Microsoft", "Windows", "Start Menu", "Programs"));
-  if (programData) roots.push(path.join(programData, "Microsoft", "Windows", "Start Menu", "Programs"));
-  roots.push(path.join(os.homedir(), "Desktop"));
-  roots.push(path.join(process.env.PUBLIC ?? "C:\\Users\\Public", "Desktop"));
+  if (appData) {
+    roots.push({ path: path.join(appData, "Microsoft", "Windows", "Start Menu", "Programs"), startMenu: true });
+  }
+  if (programData) {
+    roots.push({ path: path.join(programData, "Microsoft", "Windows", "Start Menu", "Programs"), startMenu: true });
+  }
+  roots.push({ path: path.join(os.homedir(), "Desktop"), startMenu: false });
+  roots.push({ path: path.join(process.env.PUBLIC ?? "C:\\Users\\Public", "Desktop"), startMenu: false });
   return roots;
 }
 
 /**
+ * Whether a change under a watched folder can alter the app index. Desktops
+ * often hold whole projects, so only launchable file types count there. In the
+ * Start Menu an extensionless name is usually a program folder an uninstaller
+ * removed in one step, so it counts too.
+ */
+export function isAppIndexChange(fileName: string | null | undefined, startMenu: boolean): boolean {
+  if (!fileName) return true;
+  const extension = path.extname(fileName).toLowerCase();
+  if (WATCHED_EXTENSIONS.has(extension)) return true;
+  return startMenu && extension === "";
+}
+
+/**
  * Watch the Start Menu and desktop folders and call `onChange` once a burst of
- * changes settles. Installers write several shortcuts in a row, so events are
- * debounced. Returns a function that stops every watcher.
+ * launchable-file changes settles. Installers write several shortcuts in a
+ * row, so events are debounced. Returns a function that stops every watcher.
  */
 export function watchAppIndexRoots(
-  onChange: () => void,
+  onChange: (change: AppIndexChange) => void,
   debounceMs = 1_500,
-  roots: string[] = appIndexWatchRoots(),
+  roots: Array<string | AppIndexWatchRoot> = appIndexWatchRoots(),
 ): () => void {
   const watchers: FSWatcher[] = [];
   let timer: NodeJS.Timeout | null = null;
-  const schedule = (): void => {
+  let startMenuChanged = false;
+  const schedule = (startMenu: boolean): void => {
+    if (startMenu) startMenuChanged = true;
     if (timer) clearTimeout(timer);
     timer = setTimeout(() => {
       timer = null;
-      onChange();
+      const change = { startMenu: startMenuChanged };
+      startMenuChanged = false;
+      onChange(change);
     }, debounceMs);
   };
-  for (const root of new Set(roots.map((item) => path.resolve(item)))) {
+  const unique = new Map<string, boolean>();
+  for (const root of roots) {
+    const item = typeof root === "string" ? { path: root, startMenu: false } : root;
+    const key = path.resolve(item.path);
+    unique.set(key, (unique.get(key) ?? false) || item.startMenu);
+  }
+  for (const [root, startMenu] of unique) {
     if (!existsSync(root)) continue;
     try {
-      const watcher = watch(root, { recursive: true, persistent: false }, schedule);
+      const watcher = watch(root, { recursive: true, persistent: false }, (_event, fileName) => {
+        if (isAppIndexChange(fileName, startMenu)) schedule(startMenu);
+      });
       watcher.on("error", () => watcher.close());
       watchers.push(watcher);
     } catch {
