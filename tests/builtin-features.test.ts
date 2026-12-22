@@ -95,7 +95,7 @@ test("tool windows are reachable by Chinese, English and initials", () => {
   for (const [query, id] of cases) assert.ok(ids(query).includes(id), `${query} → ${id}`);
 });
 
-test("port / IP / plain-text paste are reachable from the search box", () => {
+test("port / IP are reachable, while plain-text copy is contextual only", () => {
   const cases: Array<[string, string]> = [
     ["端口", "builtin:port"],
     ["端口占用", "builtin:port"],
@@ -104,11 +104,9 @@ test("port / IP / plain-text paste are reachable from the search box", () => {
     ["ip地址", "builtin:ip"],
     ["本机ip", "builtin:ip"],
     ["网卡", "builtin:ip"],
-    ["粘贴为纯文本", "builtin:plain-text-paste"],
-    ["去格式粘贴", "builtin:plain-text-paste"],
-    ["plain text", "builtin:plain-text-paste"],
   ];
   for (const [query, id] of cases) assert.ok(ids(query).includes(id), `${query} → ${id}`);
+  assert.equal(ids("粘贴为纯文本").includes("builtin:plain-text-paste"), false);
 });
 
 test("unrelated words do not match", () => {  assert.deepEqual(matchBuiltinFeatures(""), []);

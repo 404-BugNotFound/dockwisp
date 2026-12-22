@@ -81,14 +81,23 @@ async function restoreClipboard(helper: MouseHelper, snapshot: ClipboardSnapshot
  * previous clipboard content is put back afterwards unless something else
  * changed the clipboard in the meantime. Null when nothing is selected.
  */
-export async function captureSelection(helper: MouseHelper): Promise<SelectionContent | null> {
+export async function captureSelection(
+  helper: MouseHelper,
+  diagnostic: (stage: string) => void = () => undefined,
+): Promise<SelectionContent | null> {
+  diagnostic("waiting for hotkey keys to be released");
   await waitForKeysReleased(helper);
+  diagnostic("hotkey keys released; reading UI Automation selection");
   const direct = (await helper.readSelectedText().catch(() => "")).trim();
-  if (direct) return { kind: "text", text: direct };
+  if (direct) {
+    diagnostic(`UI Automation selection length=${direct.length}`);
+    return { kind: "text", text: direct };
+  }
 
   // The helper copies every clipboard format (images included) in its own
   // process; the text-only fallback is for helpers without "clipsnap".
   const kept = await helper.clipboardSnapshot("save").catch(() => false);
+  diagnostic(`UI Automation empty; clipboard snapshot=${kept ? "native" : "text-only"}`);
   const snapshot = kept
     ? null
     : snapshotClipboard((await helper.getClipboardInfo().catch(() => null))?.files ?? []);
@@ -101,6 +110,7 @@ export async function captureSelection(helper: MouseHelper): Promise<SelectionCo
     copied = await waitForSequenceChange(helper, before, 20);
   }
   if (copied === before) {
+    diagnostic("simulated Ctrl+C and Ctrl+Insert produced no clipboard change");
     if (kept) await helper.clipboardSnapshot("drop").catch(() => false);
     return null;
   }
@@ -109,6 +119,7 @@ export async function captureSelection(helper: MouseHelper): Promise<SelectionCo
   const info = await helper.getClipboardInfo().catch(() => null);
   const files = info?.files ?? [];
   const text = files.length > 0 ? "" : clipboard.readText();
+  diagnostic(files.length > 0 ? `clipboard files=${files.length}` : `clipboard text length=${text.length}`);
   if ((await helper.getClipboardSequence()) === copied) await restoreClipboard(helper, snapshot);
   else if (kept) await helper.clipboardSnapshot("drop").catch(() => false);
   if (files.length > 0) return { kind: "files", files };

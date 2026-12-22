@@ -2,7 +2,9 @@ import { contextBridge, ipcRenderer, webUtils } from "electron";
 
 contextBridge.exposeInMainWorld("dockwisp", {
   search: (input: unknown) => ipcRenderer.invoke("launcher:search", input),
+  searchDiagnostic: (payload: unknown) => ipcRenderer.send("launcher:search-diagnostic", payload),
   execute: (id: string) => ipcRenderer.invoke("launcher:execute", id),
+  copyPlainText: (text: string) => ipcRenderer.invoke("launcher:copy-plain-text", text),
   hide: () => ipcRenderer.send("launcher:hide"),
   getSettings: () => ipcRenderer.invoke("settings:get"),
   updateSettings: (settings: unknown) => ipcRenderer.invoke("settings:update", settings),

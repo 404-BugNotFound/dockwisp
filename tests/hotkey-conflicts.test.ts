@@ -13,12 +13,24 @@ const slots = (overrides: Partial<Record<string, string>> = {}): HotkeySlot[] =>
   { id: "screenshot", label: "截图", hotkey: overrides.screenshot ?? "Alt+Shift+S" },
   { id: "topmost", label: "窗口置顶", hotkey: overrides.topmost ?? "Ctrl+Alt+T" },
   { id: "clipboard", label: "剪贴板历史", hotkey: overrides.clipboard ?? "Alt+V" },
-  { id: "plainText", label: "粘贴为纯文本", hotkey: overrides.plainText ?? "" },
   { id: "superPanel", label: "超级面板", hotkey: overrides.superPanel ?? "Ctrl+Alt+Space" },
 ];
 
 test("default hotkeys do not conflict", () => {
   assert.deepEqual(findHotkeyConflicts(slots()), []);
+});
+
+test("removed plain-text hotkey is not a registration slot", () => {
+  const settings = {
+    hotkey: "Alt+Space",
+    screenshotHotkey: "Alt+Shift+S",
+    topmostHotkey: "Ctrl+Alt+T",
+    clipboardEnabled: true,
+    clipboardHotkey: "Alt+V",
+    superPanelHotkey: "Ctrl+Alt+Space",
+    shortcutBindings: [],
+  };
+  assert.equal(appHotkeySlots(settings).some((slot) => slot.id === "plainText"), false);
 });
 
 test("same combination in another spelling or order conflicts", () => {
@@ -41,7 +53,7 @@ test("same combination in another spelling or order conflicts", () => {
 });
 
 test("empty hotkeys never conflict", () => {
-  assert.deepEqual(findHotkeyConflicts(slots({ plainText: "", clipboard: "" })), []);
+  assert.deepEqual(findHotkeyConflicts(slots({ clipboard: "" })), []);
 });
 
 test("result bindings take part, and only changed slots are reported", () => {
@@ -66,7 +78,6 @@ test("settings patch: changed hotkey that collides is reported, disabled clipboa
     topmostHotkey: "",
     clipboardEnabled: true,
     clipboardHotkey: "Alt+V",
-    plainTextPasteHotkey: "",
     superPanelHotkey: "",
     shortcutBindings: [{ id: "x", hotkey: "Ctrl+Alt+K", target: { title: "记事本" } }],
   };

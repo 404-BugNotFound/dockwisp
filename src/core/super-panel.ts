@@ -62,12 +62,18 @@ export interface SuperPanelModel {
 
 /** Longest selection the text actions work on (the QR tool caps at 4000 too). */
 export const SUPER_PANEL_TEXT_LIMIT = 100_000;
-/** How long the right button must be held to open the panel. */
-export const RIGHT_LONG_PRESS_MS = 350;
+/** Default and supported range for holding the right button to open the panel. */
+export const RIGHT_LONG_PRESS_MS = 2_000;
+export const RIGHT_LONG_PRESS_MIN_MS = 1_000;
+export const RIGHT_LONG_PRESS_MAX_MS = 5_000;
 
 /** Threshold sent to the native hook; 0 means it never holds the right button. */
-export function rightLongPressThreshold(enabled: boolean): number {
-  return enabled ? RIGHT_LONG_PRESS_MS : 0;
+export function rightLongPressThreshold(enabled: boolean, milliseconds = RIGHT_LONG_PRESS_MS): number {
+  if (!enabled) return 0;
+  return Math.min(
+    RIGHT_LONG_PRESS_MAX_MS,
+    Math.max(RIGHT_LONG_PRESS_MIN_MS, Math.round(milliseconds)),
+  );
 }
 const QR_LIMIT = 2_000;
 const CALC_LIMIT = 200;

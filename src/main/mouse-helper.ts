@@ -31,6 +31,7 @@ interface HelperResponse {
   bltMs?: number;
   dibMs?: number;
   sendMs?: number;
+  captureMode?: string;
   remote?: boolean;
   topmost?: boolean;
   hwnd?: string;
@@ -45,6 +46,7 @@ export interface CaptureResult {
   height: number;
   /** Helper-side stage durations (ms) plus the end-to-end request time. */
   timings: { blt: number; dib: number; send: number; total: number };
+  mode: "captureblt" | "srccopy-rdp";
 }
 
 function withTimeout<T>(promise: Promise<T>, milliseconds: number): Promise<T> {
@@ -442,7 +444,7 @@ export class MouseHelper extends EventEmitter {
         [String(Math.round(x)), String(Math.round(y)), String(w), String(h), pipeName],
         5_000,
       );
-      if (!response.ok) return null;
+      if (!response.ok) throw new Error(`native screen capture failed: ${response.error ?? "unknown"}`);
       const data = await withTimeout(pixels, 2_000);
       return {
         pixels: data,
@@ -454,6 +456,7 @@ export class MouseHelper extends EventEmitter {
           send: response.sendMs ?? 0,
           total: Math.round((receivedAt || performance.now()) - started),
         },
+        mode: response.captureMode === "srccopy-rdp" ? "srccopy-rdp" : "captureblt",
       };
     } finally {
       server.close();

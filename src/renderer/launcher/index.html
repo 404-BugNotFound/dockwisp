@@ -118,8 +118,12 @@
             <input id="super-panel-hotkey" type="text" placeholder="Ctrl+Alt+Space" />
           </label>
           <label class="toggle-row">
-            <span><strong>长按右键呼出超级面板</strong><small>按住右键约 0.35 秒弹出；短按仍是右键菜单，按住拖动不受影响</small></span>
+            <span><strong>长按右键呼出超级面板</strong><small>默认关闭；短按仍是右键菜单，按住拖动不受影响</small></span>
             <input id="right-long-press" type="checkbox" class="toggle" />
+          </label>
+          <label class="appearance-row">
+            <span>长按右键触发时间 <em id="right-long-press-value">2 秒</em></span>
+            <input id="right-long-press-ms" class="opacity-slider" type="range" min="1000" max="5000" step="1000" value="2000" />
           </label>
           <div class="position-row">
             <span><strong>窗口位置</strong><small>拖动搜索栏边缘或尾部图标可移动并记住位置</small></span>
@@ -196,13 +200,6 @@
           </label>
           <div class="health-row">
             <span id="clipboard-hotkey-state" class="health-badge">剪贴板快捷键状态未知</span>
-          </div>
-          <label class="full-row-field">
-            <span>粘贴为纯文本快捷键 <small>去格式后粘贴到当前窗口；留空则不注册（默认留空）</small></span>
-            <input id="plain-text-hotkey" type="text" placeholder="未绑定" />
-          </label>
-          <div class="health-row">
-            <span id="plain-text-hotkey-state" class="health-badge">纯文本粘贴快捷键状态未知</span>
           </div>
           <div class="position-row">
             <span><strong>清空历史</strong><small>删除全部已保存的记录</small></span>

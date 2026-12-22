@@ -94,6 +94,7 @@ const customItemCount = document.querySelector("#custom-item-count");
 const FILE_PREFIXES = ["文件 ", "file "];
 const FILE_MODE_RE = /^(?:文件|file)\s+/i;
 const MAX_VISIBLE_ROWS = 8;
+const RENDER_CHUNK_ROWS = 8;
 const ROW_HEIGHT = 64; // one result row incl. margin
 const BAR_HEIGHT = 64;
 const LIST_PADDING = 20; // results top+bottom padding (8px top + 12px bottom)
@@ -130,6 +131,58 @@ let suppressNextClick = false;
 let fileTagPaths = [];
 // Tracks in-flight "转换为 X" rows by match id so their row shows a spinner.
 const convertingIds = new Set();
+let plainTextPasteContext = null;
+let pendingPasteInput = false;
+let resultRenderToken = 0;
+let latestInputTiming = null;
+
+function reportSearchDiagnostic(stage, values) {
+  if (!api || typeof api.searchDiagnostic !== "function") return;
+  api.searchDiagnostic({ stage, ...values });
+}
+
+// Chromium reports renderer long tasks directly. The event-loop probe covers
+// older builds and gaps where PerformanceObserver is unavailable. Neither path
+// records the query or clipboard contents.
+try {
+  const observer = new PerformanceObserver((list) => {
+    for (const entry of list.getEntries()) {
+      reportSearchDiagnostic("longtask", { durationMs: entry.duration });
+    }
+  });
+  observer.observe({ entryTypes: ["longtask"] });
+} catch {
+  // Long-task observation is best-effort.
+}
+let rendererProbeTick = performance.now();
+setInterval(() => {
+  const now = performance.now();
+  const delay = now - rendererProbeTick - 250;
+  rendererProbeTick = now;
+  if (delay > 200) reportSearchDiagnostic("renderer-stall", { durationMs: delay });
+}, 250);
+
+function contextualPlainTextRow() {
+  if (!plainTextPasteContext) return null;
+  return {
+    id: "context:plain-text-copy",
+    kind: "builtin",
+    action: "plain-text-copy",
+    title: "复制为纯文本到剪贴板",
+    subtitle: "来自刚才粘贴的富文本",
+    score: 10_000,
+  };
+}
+
+function clearPlainTextPasteContext() {
+  plainTextPasteContext = null;
+  pendingPasteInput = false;
+}
+
+function withPlainTextPasteCandidate(list) {
+  const row = contextualPlainTextRow();
+  return row ? [row, ...list.filter((match) => match.id !== row.id)] : list;
+}
 
 const WINDOW_DRAG_THRESHOLD = 4;
 const WINDOW_DRAG_EDGE = 10;
@@ -393,8 +446,8 @@ function prepareResultRender() {
   hoverArmed = false;
 }
 
-function appendRenderedResults(startIndex) {
-  for (let index = startIndex; index < matches.length; index += 1) {
+function appendRenderedResults(startIndex, endIndex = matches.length) {
+  for (let index = startIndex; index < Math.min(endIndex, matches.length); index += 1) {
     const match = matches[index];
     const item = document.createElement("li");
     const statusRow = isStatusRow(match);
@@ -450,13 +503,28 @@ function appendRenderedResults(startIndex) {
 }
 
 function renderResults() {
+  const token = ++resultRenderToken;
   prepareResultRender();
   results.replaceChildren();
   results.scrollTop = 0;
-  appendRenderedResults(0);
+  // Only create the visible rows before the first paint. Off-screen rows are
+  // appended in small frame-sized chunks, and a newer search cancels the work.
+  appendRenderedResults(0, MAX_VISIBLE_ROWS);
+  const appendChunk = () => {
+    if (token !== resultRenderToken || results.children.length >= matches.length) return;
+    const rendered = results.children.length;
+    const end = Math.min(rendered + RENDER_CHUNK_ROWS, matches.length);
+    appendRenderedResults(rendered, end);
+    requestAnimationFrame(appendChunk);
+  };
+  if (results.children.length < matches.length) requestAnimationFrame(appendChunk);
 }
 
 function syncSelection() {
+  // Keyboard navigation can reach a row before its deferred render frame.
+  if (selected >= results.children.length) {
+    appendRenderedResults(results.children.length, selected + 1);
+  }
   const children = results.children;
   for (let i = 0; i < children.length; i += 1) {
     children[i].classList.toggle("selected", i === selected);
@@ -525,6 +593,7 @@ async function runSearch(input, quiet = false) {
     ? { type: "files", data: fileTagPaths.slice() }
     : { type: "text", data: query.value });
   const token = ++searchToken;
+  if (latestInputTiming) latestInputTiming.token = token;
   // A fresh result set replaces the rows; any armed "end process" state is gone.
   resetArmedPortRow();
   const fileMode = isFileModeInput(resolved);
@@ -549,8 +618,10 @@ async function runSearch(input, quiet = false) {
     showResults();
   }
 
+  const ipcStarted = performance.now();
   try {
     const next = await api.search(resolved);
+    const ipcMs = performance.now() - ipcStarted;
     if (token !== searchToken) return;
     hasSearched = true;
     const { list, page } = unpackSearchResponse(next);
@@ -611,9 +682,25 @@ async function runSearch(input, quiet = false) {
       }
     }
 
-    matches = applyFileTagFilter(list);
+    matches = applyFileTagFilter(withPlainTextPasteCandidate(list));
     selected = 0;
+    const renderStarted = performance.now();
     showResults();
+    const renderMs = performance.now() - renderStarted;
+    requestAnimationFrame(() => {
+      const paintMs = performance.now() - renderStarted;
+      const inputToPaintMs = latestInputTiming && latestInputTiming.token === token
+        ? performance.now() - latestInputTiming.at
+        : 0;
+      if (ipcMs > 50 || renderMs > 16 || paintMs > 32 || inputToPaintMs > 50) reportSearchDiagnostic("search", {
+        inputToPaintMs,
+        ipcMs,
+        renderMs,
+        paintMs,
+        results: matches.length,
+      });
+      if (latestInputTiming && latestInputTiming.token === token) latestInputTiming = null;
+    });
   } catch (error) {
     if (token !== searchToken) return;
     const message = error.message || String(error);
@@ -681,7 +768,11 @@ async function loadMoreFiles() {
     }
     applyFilePage(page, pendingQuery, requestedOffset);
     if (additions.length > 0) {
-      appendRenderedResults(startIndex);
+      // If the first page is still being appended frame by frame, inserting
+      // page two now would put it ahead of the unfinished rows. The active
+      // render loop reads the expanded matches array and will reach page two.
+      // When page one is already complete, no loop may remain, so append now.
+      if (results.children.length >= startIndex) appendRenderedResults(startIndex);
       applyResize();
     }
   } catch (error) {
@@ -703,6 +794,7 @@ function activate(index) {
   if (isStatusRow(match)) return;
   // Builtin file-search switch
   if (match.kind === "builtin" && match.action === "file-search") {
+    clearPlainTextPasteContext();
     query.value = FILE_PREFIXES[0] + (match.payload ?? "");
     closeContextMenu();
     runSearch();
@@ -711,6 +803,7 @@ function activate(index) {
   }
   // Builtin window-search switch
   if (match.kind === "builtin" && match.action === "window-search") {
+    clearPlainTextPasteContext();
     query.value = "窗口 " + (match.payload ?? "");
     closeContextMenu();
     runSearch();
@@ -719,6 +812,7 @@ function activate(index) {
   }
   // Builtin topmost-search switch
   if (match.kind === "builtin" && match.action === "topmost-search") {
+    clearPlainTextPasteContext();
     query.value = "置顶 " + (match.payload ?? "");
     closeContextMenu();
     runSearch();
@@ -727,6 +821,7 @@ function activate(index) {
   }
   // Builtin clipboard-history switch
   if (match.kind === "builtin" && match.action === "clipboard-history") {
+    clearPlainTextPasteContext();
     query.value = "剪贴板 ";
     closeContextMenu();
     runSearch();
@@ -735,6 +830,7 @@ function activate(index) {
   }
   // Builtin port-search switch
   if (match.kind === "builtin" && match.action === "port-search") {
+    clearPlainTextPasteContext();
     query.value = "端口 ";
     closeContextMenu();
     runSearch();
@@ -743,6 +839,7 @@ function activate(index) {
   }
   // Builtin ip-search switch
   if (match.kind === "builtin" && match.action === "ip-search") {
+    clearPlainTextPasteContext();
     query.value = "ip";
     closeContextMenu();
     runSearch();
@@ -765,9 +862,8 @@ function activate(index) {
     void runPublicIp(match);
     return;
   }
-  // Paste as plain text: main hides the launcher and pastes; report failures.
-  if (match.kind === "builtin" && match.action === "plain-text-paste") {
-    void runPlainTextPaste(match);
+  if (match.kind === "builtin" && match.action === "plain-text-copy") {
+    void runPlainTextCopy(match);
     return;
   }  // Convert-to: run in-process, showing a spinner on this row, then a toast
   // with open / reveal actions. The launcher stays open during conversion.
@@ -908,19 +1004,33 @@ async function runPublicIp(match) {
   }
 }
 
-/* ---------- paste as plain text ---------- */
-// Main keeps the launcher open until the clipboard is written; a failure comes
-// back as a message (Sunlogin and other remote tools can hold the clipboard).
-async function runPlainTextPaste(match) {
+/* ---------- contextual plain-text copy ---------- */
+async function runPlainTextCopy(match) {
   if (match.loading) return;
+  const context = plainTextPasteContext;
+  if (!context) return;
+  const originalSubtitle = match.subtitle;
   match.loading = true;
+  renderResults();
   try {
-    const result = await api.execute(match.id);
-    if (!result || !result.ok) showToast((result && result.message) || "没有可粘贴的文本");
+    const result = await api.copyPlainText(context.text);
+    if (result && result.ok) {
+      // The action belongs to one paste event. Consume it after a successful
+      // copy, but never clear a newer paste that arrived during clipboard
+      // retries for this one.
+      if (plainTextPasteContext === context) clearPlainTextPasteContext();
+      match.subtitle = "已复制";
+      showToast("已复制");
+    } else {
+      match.subtitle = originalSubtitle;
+      showToast((result && result.message) || "复制失败");
+    }
   } catch (error) {
+    match.subtitle = originalSubtitle;
     showToast(error.message || String(error));
   } finally {
     match.loading = false;
+    renderResults();
   }
 }
 
@@ -1014,6 +1124,7 @@ const UNBINDABLE_ACTIONS = new Set([
   "video-editor",
   "clipboard-paste",
   "clipboard-candidate",
+  "plain-text-copy",
   "port-kill",
   "ip-public",
 ]);
@@ -1427,6 +1538,7 @@ function renderFileTags() {
 }
 
 function enterFileTagMode(paths) {
+  clearPlainTextPasteContext();
   const unique = [];
   const seen = new Set();
   for (const filePath of [...fileTagPaths, ...paths]) {
@@ -1479,7 +1591,13 @@ async function runTypedSearch() {
     void runTypedSearch();
   }
 }
-query.addEventListener("input", () => {
+query.addEventListener("input", (event) => {
+  const now = performance.now();
+  const eventDelayMs = Math.max(0, now - event.timeStamp);
+  latestInputTiming = { at: now, token: searchToken + 1 };
+  if (eventDelayMs > 16) reportSearchDiagnostic("input", { eventDelayMs });
+  if (pendingPasteInput) pendingPasteInput = false;
+  else plainTextPasteContext = null;
   closeContextMenu();
   void runTypedSearch();
 });
@@ -1492,6 +1610,13 @@ query.addEventListener("input", () => {
 query.addEventListener("paste", async (event) => {
   const clip = event.clipboardData;
   const types = [...(clip?.types || [])];
+  const normalizedTypes = types.map((type) => type.toLowerCase());
+  const rich = normalizedTypes.includes("text/html") ||
+    normalizedTypes.includes("text/uri-list") ||
+    normalizedTypes.some((type) => type === "text/rtf" || type.includes("richtext"));
+  const pastedText = clip?.getData("text/plain") || clip?.getData("text/uri-list") || "";
+  plainTextPasteContext = rich && pastedText.trim() ? { text: pastedText } : null;
+  pendingPasteInput = true;
   const hasFiles = types.includes("Files") || (clip?.files && clip.files.length > 0);
   // A pure-text paste (no file payload) keeps the native behaviour.
   if (!hasFiles && types.includes("text/plain")) return;
@@ -1500,6 +1625,8 @@ query.addEventListener("paste", async (event) => {
   if (!paths || !paths.length) return;
   // Resolved real file paths: take over the paste and show file tags.
   event.preventDefault();
+  pendingPasteInput = false;
+  clearPlainTextPasteContext();
   enterFileTagMode(paths);
 });
 
@@ -1578,6 +1705,7 @@ document.addEventListener("drop", async (event) => {
     if (remaining.length > 0) {
       enterFileTagMode(remaining);
     } else if (added.length > 0) {
+      clearPlainTextPasteContext();
       query.value = added[0].name;
       runSearch();
       query.focus();
@@ -1917,6 +2045,7 @@ function createPluginCard(plugin) {
       return;
     }
     closeSettings();
+    clearPlainTextPasteContext();
     query.value = plugin.name;
     runSearch();
     query.focus();
@@ -2296,11 +2425,10 @@ async function openSettings(page = "settings") {
   document.querySelector("#ffmpeg-path").value = settings.ffmpegPath || "";
   document.querySelector("#clipboard-enabled").checked = settings.clipboardEnabled !== false;
   document.querySelector("#clipboard-hotkey").value = settings.clipboardHotkey || "";
-  document.querySelector("#plain-text-hotkey").value = settings.plainTextPasteHotkey || "";
   document.querySelector("#super-panel-hotkey").value = settings.superPanelHotkey || "";
   document.querySelector("#right-long-press").checked = settings.rightLongPressSuperPanel === true;
+  updateRightLongPressSlider(settings.rightLongPressMs);
   updateClipboardBadge(settings);
-  updatePlainTextBadge(settings);
   updateSuperPanelBadge(settings);
   phraseEditor.render(settings.quickPhrases);
   webEditor.render(settings.webShortcuts);
@@ -2383,7 +2511,6 @@ function updateHotkeyBadges(saved) {
     : "置顶快捷键注册失败";
   topmostHotkeyState.className = `health-badge ${saved.registeredTopmostHotkey ? "ok" : "warn"}`;
   updateClipboardBadge(saved);
-  updatePlainTextBadge(saved);
   updateSuperPanelBadge(saved);
 }
 
@@ -2401,18 +2528,12 @@ function updateSuperPanelBadge(saved) {
   badge.className = `health-badge ${saved.registeredSuperPanelHotkey ? "ok" : "warn"}`;
 }
 
-function updatePlainTextBadge(saved) {
-  const badge = document.querySelector("#plain-text-hotkey-state");
-  if (!badge) return;
-  if (!saved.plainTextPasteHotkey) {
-    badge.textContent = "未绑定快捷键 · 输入“粘贴为纯文本”使用";
-    badge.className = "health-badge";
-    return;
-  }
-  badge.textContent = saved.registeredPlainTextHotkey
-    ? `纯文本粘贴快捷键已启用 · ${saved.registeredPlainTextHotkey}`
-    : "纯文本粘贴快捷键注册失败（可能被其他程序占用）";
-  badge.className = `health-badge ${saved.registeredPlainTextHotkey ? "ok" : "warn"}`;
+function updateRightLongPressSlider(milliseconds) {
+  const value = Math.min(5000, Math.max(1000, Number(milliseconds) || 2000));
+  const slider = document.querySelector("#right-long-press-ms");
+  const label = document.querySelector("#right-long-press-value");
+  if (slider) slider.value = String(value);
+  if (label) label.textContent = `${value / 1000} 秒`;
 }
 
 function updateClipboardBadge(saved) {
@@ -2448,9 +2569,9 @@ async function applySettingChange(patch) {
     document.querySelector("#ffmpeg-path").value = saved.ffmpegPath || "";
     document.querySelector("#clipboard-enabled").checked = saved.clipboardEnabled !== false;
     document.querySelector("#clipboard-hotkey").value = saved.clipboardHotkey || "";
-    document.querySelector("#plain-text-hotkey").value = saved.plainTextPasteHotkey || "";
     document.querySelector("#super-panel-hotkey").value = saved.superPanelHotkey || "";
     document.querySelector("#right-long-press").checked = saved.rightLongPressSuperPanel === true;
+    updateRightLongPressSlider(saved.rightLongPressMs);
     // On a conflict nothing was saved and the fields above show the old values.
     status.textContent = saved.hotkeyConflict ? `未保存：${saved.hotkeyConflict}` : "已自动保存";
   } catch (error) {
@@ -2472,9 +2593,9 @@ const settingFields = [
   ["#ffmpeg-path", (el) => ({ ffmpegPath: el.value })],
   ["#clipboard-enabled", (el) => ({ clipboardEnabled: el.checked })],
   ["#clipboard-hotkey", (el) => ({ clipboardHotkey: el.value })],
-  ["#plain-text-hotkey", (el) => ({ plainTextPasteHotkey: el.value })],
   ["#super-panel-hotkey", (el) => ({ superPanelHotkey: el.value })],
   ["#right-long-press", (el) => ({ rightLongPressSuperPanel: el.checked })],
+  ["#right-long-press-ms", (el) => ({ rightLongPressMs: Number(el.value) })],
   [
     "#process-blacklist",
     (el) => ({
@@ -2491,7 +2612,10 @@ for (const [selector, toPatch] of settingFields) {
   // blur or Enter, so a half-typed hotkey is never registered.
   element?.addEventListener("change", () => void applySettingChange(toPatch(element)));
 }
-for (const selector of ["#hotkey", "#screenshot-hotkey", "#topmost-hotkey", "#clipboard-hotkey", "#plain-text-hotkey", "#super-panel-hotkey", "#translation-endpoint", "#translation-key", "#long-press", "#ffmpeg-path"]) {
+document.querySelector("#right-long-press-ms")?.addEventListener("input", (event) => {
+  updateRightLongPressSlider(event.currentTarget.value);
+});
+for (const selector of ["#hotkey", "#screenshot-hotkey", "#topmost-hotkey", "#clipboard-hotkey", "#super-panel-hotkey", "#translation-endpoint", "#translation-key", "#long-press", "#ffmpeg-path"]) {
   document.querySelector(selector)?.addEventListener("keydown", (event) => {
     if (event.key === "Enter") event.currentTarget.blur();
   });
@@ -2866,6 +2990,7 @@ api.onOpenSettings((page) => openSettings(page));
 // The clipboard hotkey opens the launcher straight into clipboard mode.
 api.onSetQuery((text) => {
   if (!settingsPanel.hidden) closeSettings();
+  clearPlainTextPasteContext();
   clearFileTags();
   query.value = text;
   // The focus that follows the summon must not select the prefix, or typing
@@ -2875,7 +3000,9 @@ api.onSetQuery((text) => {
   focusQuery();
 });
 api.onIndexUpdated(() => {
-  if (!launcher.hidden) runSearch();
+  // Share the typed-search single-flight gate. An index rebuild arriving while
+  // the user types must not add another stale search beside the pending latest.
+  if (!launcher.hidden) void runTypedSearch();
 });
 
 /* ---------- theme ---------- */

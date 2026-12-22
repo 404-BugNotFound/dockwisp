@@ -64,6 +64,7 @@ import {
 } from "./start-apps";
 import { registerUpdater } from "./updater";
 import { diagLog } from "./diag-log";
+import { rendererSearchDiagnostic, SEARCH_VISIBLE_ROWS } from "../core/search-performance";
 import { HostsController } from "./hosts-controller";
 import { DiffController } from "./diff-controller";
 import { ToolsController } from "./tools-controller";
@@ -94,8 +95,8 @@ import {
   lookupPublicIp,
 } from "./net-tools";
 import { buildIpRows, describePortGroup, killConfirmStep, parseIpQuery, parsePortQuery, type KillTicket } from "../core/net-tools";
-import { isBlankPlainText, plainTextFromClipboard } from "../core/plain-text";
 import { clipboardPreview, relativeTime } from "../core/clipboard-history";
+import { plainTextCopyFeedback } from "../core/plain-text-paste";
 import { expandPhrase, matchQuickPhrases } from "../core/quick-phrases";
 import { DEFAULT_WEB_SHORTCUTS, matchWebShortcut } from "../core/web-shortcuts";
 import {
@@ -121,7 +122,8 @@ import { ScreenshotController } from "./screenshot-controller";
 import { AppSettings, SettingsStore } from "./settings";
 import { TranslationController } from "./translation-controller";
 import { TRAY_ICON_DATA_URL } from "./tray-icon";
-import { UsageStore } from "./usage-store";
+import { shouldRecordUsage, UsageStore } from "./usage-store";
+import { rankSearchMatches } from "../core/search-ranking";
 import {
   createLauncherWindow,
   defaultLauncherPosition,
@@ -221,10 +223,6 @@ let activateLauncher: () => void | Promise<unknown> = () => undefined;
 // clipboard paste can go back there; assigned once the helper has started.
 let captureForeground: () => void = () => undefined;
 let openClipboardHistory: () => void = () => undefined;
-// Converts the clipboard to plain text and pastes it into the previous window;
-// assigned once the clipboard history exists.
-let pastePlainTextToForeground: () => void = () => undefined;
-let registeredPlainTextHotkey = "";
 // Reads the current selection and shows the super panel; assigned with the tool windows.
 let openSuperPanel: () => void = () => undefined;
 let applyRightLongPress: (settings: AppSettings) => void = () => undefined;
@@ -1091,9 +1089,6 @@ const IP_ICON_URL = toolIconUrl(
   '<circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3c2.5 2.6 3.8 5.6 3.8 9s-1.3 6.4-3.8 9c-2.5-2.6-3.8-5.6-3.8-9S9.5 5.6 12 3Z"/>',
 );
 
-const PLAIN_TEXT_ICON_URL = toolIconUrl(
-  '<path d="M4 5h12M4 10h9M4 15h12M4 20h7"/><path d="m17 18 2 2 3-4"/>',
-);
 
 type ToolId = "color-picker" | "ruler" | "qrcode" | "regex" | "json" | "notes" | "env" | "rename" | "hash" | "image-compress";
 
@@ -1262,13 +1257,6 @@ const BUILTIN_FEATURE_META: Record<string, BuiltinFeatureMeta> = {
     payload: "",
     iconUrl: IP_ICON_URL,
   },
-  "builtin:plain-text-paste": {
-    action: "plain-text-paste",
-    title: "粘贴为纯文本",
-    subtitle: "去掉格式后粘贴到调出 Dockwisp 之前的窗口",
-    payload: "",
-    iconUrl: PLAIN_TEXT_ICON_URL,
-  },
   "builtin:translate-window": {
     action: "translate-window",
     title: "翻译",
@@ -1416,15 +1404,17 @@ async function serializeMatch(
   return match;
 }
 
-/** Serialise a result set, attaching real icons only to the top app items. */
+/**
+ * Serialise a result set, attaching real icons only to the initially visible
+ * rows. PE/shortcut icon extraction does synchronous random-access reads, so
+ * doing it for off-screen rows delays the search IPC and therefore typing.
+ */
 async function serializeMatches(matches: SearchMatch[]): Promise<SearchMatch[]> {
-  let iconBudget = 24;
   return Promise.all(
-    matches.map((match) => {
+    matches.map((match, index) => {
       // App icons are the user-facing requirement; extracting icons for arbitrary
       // files is slow (dozens of shell icon lookups per query) and not worth it.
-      const wantsIcon = match.kind === "app" && iconBudget > 0;
-      if (wantsIcon) iconBudget -= 1;
+      const wantsIcon = match.kind === "app" && index < SEARCH_VISIBLE_ROWS;
       return serializeMatch(match, wantsIcon);
     }),
   );
@@ -1603,19 +1593,6 @@ async function applyHotkeys(
     }
     if (!ok) failedBindingHotkeys.push(binding.hotkey);
   }
-  // New global hotkeys go last: registerHotkey already unregistered
-  // everything, and a per-result binding may claim the same combination.
-  registeredPlainTextHotkey = "";
-  const plainTextHotkey = settings.plainTextPasteHotkey;
-  if (plainTextHotkey) {
-    try {
-      if (globalShortcut.register(plainTextHotkey, () => pastePlainTextToForeground())) {
-        registeredPlainTextHotkey = plainTextHotkey;
-      }
-    } catch {
-      // Invalid accelerator string: leave the hotkey unregistered.
-    }
-  }
   registeredSuperPanelHotkey = "";
   const superPanelHotkey = helperReady ? settings.superPanelHotkey : "";
   if (superPanelHotkey) {
@@ -1697,7 +1674,10 @@ void app.whenReady().then(async () => {
   const captureSettingsPath = process.argv
     .find((item) => item.startsWith("--capture-settings="))
     ?.slice(19);
-  const systemIconsReady = warmSystemIcons();
+  // Shell icon lookup can take seconds on an unhealthy/RDP shell. Warm it in
+  // the background; searches use the existing SVG fallback until it finishes.
+  // Never make keyboard input wait for unrelated system-command decoration.
+  void warmSystemIcons();
   // Main-thread stalls freeze search input whatever their cause; log the long
   // ones so a reported hitch can be matched to what ran at that moment.
   if (!smokeTest && !ocrSmokeTestPath) {
@@ -2560,24 +2540,28 @@ void app.whenReady().then(async () => {
     }
   };
 
-  const spawnDetached = (command: string, args: string[], showWindow = false): void => {
-    try {
-      // windowsHide passes SW_HIDE to the child, and GUI tools that relaunch
-      // themselves (resmon.exe -> perfmon.exe /res) inherit it and stay
-      // invisible; user-facing tools must therefore be spawned visibly.
-      const child = spawn(command, args, {
-        detached: true,
-        stdio: "ignore",
-        windowsHide: !showWindow,
-      });
-      child.on("error", () => undefined);
-      child.unref();
-    } catch {
-      // Best-effort: a missing system binary should not crash the launcher.
-    }
+  const spawnDetached = (command: string, args: string[], showWindow = false): Promise<boolean> => {
+    return new Promise((resolve) => {
+      try {
+        // windowsHide passes SW_HIDE to the child, and GUI tools that relaunch
+        // themselves (resmon.exe -> perfmon.exe /res) inherit it and stay
+        // invisible; user-facing tools must therefore be spawned visibly.
+        const child = spawn(command, args, {
+          detached: true,
+          stdio: "ignore",
+          windowsHide: !showWindow,
+        });
+        child.once("spawn", () => resolve(true));
+        child.once("error", () => resolve(false));
+        child.unref();
+      } catch {
+        // Best-effort: a missing system binary should not crash the launcher.
+        resolve(false);
+      }
+    });
   };
 
-  const runSystemCommand = async (commandId: string): Promise<void> => {
+  const runSystemCommand = async (commandId: string): Promise<boolean> => {
     // Data-driven system tools (control panel pages, .msc consoles, settings
     // URIs) share one launch path; special actions keep their explicit cases.
     const definition = SYSTEM_COMMANDS.find((command) => command.id === commandId);
@@ -2590,54 +2574,66 @@ void app.whenReady().then(async () => {
           const error = await shell.openPath(run.target);
           if (error) throw new Error(error);
         } else {
-          spawnDetached(run.target, run.args ?? [], true);
+          if (!(await spawnDetached(run.target, run.args ?? [], true))) return false;
         }
         launcher?.hide();
+        return true;
       } catch {
         // A missing optional component (for example Windows Terminal on an
         // older install) should not crash; the launcher simply stays open.
+        return false;
       }
-      return;
     }
     switch (commandId) {
-      case "lock":
-        spawnDetached("rundll32.exe", ["user32.dll,LockWorkStation"]);
-        launcher?.hide();
-        return;
-      case "sleep":
-        spawnDetached("rundll32.exe", ["powrprof.dll,SetSuspendState", "0,1,0"]);
-        launcher?.hide();
-        return;
-      case "recycle":
-        spawnDetached("powershell.exe", [
+      case "lock": {
+        const launched = await spawnDetached("rundll32.exe", ["user32.dll,LockWorkStation"]);
+        if (launched) launcher?.hide();
+        return launched;
+      }
+      case "sleep": {
+        const launched = await spawnDetached("rundll32.exe", ["powrprof.dll,SetSuspendState", "0,1,0"]);
+        if (launched) launcher?.hide();
+        return launched;
+      }
+      case "recycle": {
+        const launched = await spawnDetached("powershell.exe", [
           "-NoProfile",
           "-NonInteractive",
           "-Command",
           "Clear-RecycleBin -Force -ErrorAction SilentlyContinue",
         ]);
-        launcher?.hide();
-        return;
+        if (launched) launcher?.hide();
+        return launched;
+      }
       case "mute":
-        await helper.media("mute").catch(() => undefined);
-        return;
       case "volume-up":
-        await helper.media("up").catch(() => undefined);
-        return;
-      case "volume-down":
-        await helper.media("down").catch(() => undefined);
-        return;
-      case "taskmgr":
-        spawnDetached("taskmgr.exe", [], true);
-        launcher?.hide();
-        return;
+      case "volume-down": {
+        const action = commandId === "mute" ? "mute" : commandId === "volume-up" ? "up" : "down";
+        try {
+          await helper.media(action);
+          return true;
+        } catch {
+          return false;
+        }
+      }
+      case "taskmgr": {
+        const launched = await spawnDetached("taskmgr.exe", [], true);
+        if (launched) launcher?.hide();
+        return launched;
+      }
       case "settings":
-        void shell.openExternal("ms-settings:");
-        launcher?.hide();
-        return;
-      case "explorer":
-        spawnDetached("explorer.exe", [], true);
-        launcher?.hide();
-        return;
+        try {
+          await shell.openExternal("ms-settings:");
+          launcher?.hide();
+          return true;
+        } catch {
+          return false;
+        }
+      case "explorer": {
+        const launched = await spawnDetached("explorer.exe", [], true);
+        if (launched) launcher?.hide();
+        return launched;
+      }
       case "shutdown":
       case "restart": {
         const isShutdown = commandId === "shutdown";
@@ -2650,13 +2646,13 @@ void app.whenReady().then(async () => {
           title: "确认操作",
           message: isShutdown ? "确定要关闭电脑吗？" : "确定要重新启动电脑吗？",
         }));
-        if (result.response !== 1) return;
-        spawnDetached("shutdown.exe", [isShutdown ? "/s" : "/r", "/t", "0"]);
-        launcher?.hide();
-        return;
+        if (result.response !== 1) return false;
+        const launched = await spawnDetached("shutdown.exe", [isShutdown ? "/s" : "/r", "/t", "0"]);
+        if (launched) launcher?.hide();
+        return launched;
       }
       default:
-        return;
+        return false;
     }
   };
 
@@ -2721,52 +2717,6 @@ void app.whenReady().then(async () => {
     launcher.webContents.send("launcher:set-query", "剪贴板 ");
   };
 
-  /**
-   * "粘贴为纯文本": clean the clipboard to plain text and paste it into the
-   * window the user was in. The clipboard write is retried because remote
-   * control tools (Sunlogin) sometimes hold it open.
-   */
-  const pastePlainText = async (): Promise<{ ok: boolean; message?: string }> => {
-    const content = {
-      text: clipboard.readText(),
-      html: clipboard.availableFormats().some((format) => format === "text/html")
-        ? clipboard.readHTML()
-        : null,
-    };
-    const text = plainTextFromClipboard(content);
-    if (isBlankPlainText(text)) {
-      return { ok: false, message: "剪贴板里没有可粘贴的文本" };
-    }
-    // Hide only once there is something to paste, so a blank clipboard can be
-    // explained in the launcher itself.
-    launcher?.hide();
-    const result = await clipboardHistory.pasteText(text, previousForeground).catch((error) => ({
-      ok: false,
-      message: error instanceof Error ? error.message : String(error),
-    }));
-    if (!result.ok && Notification.isSupported()) {
-      new Notification({ title: "Dockwisp 粘贴为纯文本", body: result.message ?? "粘贴失败" }).show();
-    }
-    return result;
-  };
-  pastePlainTextToForeground = () => {
-    void (async () => {
-      // A global hotkey fires over the user's current window; the paste goes
-      // back there, so remember it before anything steals focus.
-      if (helperReady) {
-        const window = await helper.getForegroundWindow().catch(() => null);
-        if (window) previousForeground = window.hwnd;
-      }
-      await pastePlainText();
-    })().catch((error: unknown) => {
-      if (Notification.isSupported()) {
-        new Notification({
-          title: "Dockwisp 粘贴为纯文本",
-          body: error instanceof Error ? error.message : String(error),
-        }).show();
-      }
-    });
-  };
   // Builtins that only switch the launcher into a search mode.
   const superPanel = new SuperPanelController(
     helper,
@@ -2823,6 +2773,7 @@ void app.whenReady().then(async () => {
       const nativeHandle = handle.length >= 8 ? handle.readBigUInt64LE(0) : BigInt(handle.readUInt32LE(0));
       void helper.focusWindow(nativeHandle).catch(() => undefined);
     },
+    (message) => diagLog("superpanel", message),
   );
   openSuperPanel = () => {
     void superPanel.summon().catch((error: unknown) => {
@@ -2834,7 +2785,9 @@ void app.whenReady().then(async () => {
   applyRightLongPress = (settings) => {
     if (!helperReady) return;
     void helper
-      .setRightLongPress(rightLongPressThreshold(settings.rightLongPressSuperPanel))
+      .setRightLongPress(
+        rightLongPressThreshold(settings.rightLongPressSuperPanel, settings.rightLongPressMs),
+      )
       .catch((error: unknown) => {
         diagLog("superpanel", `right long-press setup failed: ${error instanceof Error ? error.message : String(error)}`);
       });
@@ -3010,15 +2963,6 @@ void app.whenReady().then(async () => {
         builtin: true,
         iconUrl: IP_ICON_URL,
       },
-      {
-        id: "builtin:plain-text-paste",
-        name: "粘贴为纯文本",
-        description: "去掉格式后粘贴到当前窗口，可设置全局快捷键",
-        version: "内置",
-        featureCount: 1,
-        builtin: true,
-        iconUrl: PLAIN_TEXT_ICON_URL,
-      },
       ...TOOL_ENTRIES.map((tool) => ({
         id: `builtin:${tool.id}`,
         name: tool.title,
@@ -3036,8 +2980,6 @@ void app.whenReady().then(async () => {
     const searchStarted = Date.now();
     // A new result set invalidates any half-confirmed "end process" row.
     pendingKill = null;
-    await systemIconsReady;
-    const iconsWaitMs = Date.now() - searchStarted;
     const input = normalizeInput(rawInput);
     // File-search mode: text prefixed with "文件 " or "file ".
     if (input.type === "text") {
@@ -3118,14 +3060,17 @@ void app.whenReady().then(async () => {
           rememberMatches([match]);
           return filePage([match], result);
         }
-        const files = rankFileMatches(result.paths, query);
+        const files = rankSearchMatches(rankFileMatches(result.paths, query), (id) => usage.boost(id)) as FileMatch[];
         rememberMatches(files, fileOffset > 0);
         return filePage(files, result);
       }
       // Window-switch mode: text prefixed with "窗口 " or "win ".
       const windowMode = input.data.match(/^(?:窗口|win)\s+(.*)$/i);
       if (windowMode) {
-        const matches = await searchWindows(windowMode[1].trim());
+        const matches = rankSearchMatches(
+          await searchWindows(windowMode[1].trim()),
+          (id) => usage.boost(id),
+        ) as BuiltinMatch[];
         rememberMatches(matches);
         return serializeMatches(matches);
       }
@@ -3263,7 +3208,11 @@ void app.whenReady().then(async () => {
         });
       }
       const pluginFileMatches = searchCommands(commands, input, 30);
-      const fileMatches = mergeMatches([matches, pluginFileMatches], 36);
+      const fileMatches = rankSearchMatches(
+        mergeMatches([matches, pluginFileMatches], 200),
+        (id) => usage.boost(id),
+        36,
+      );
       rememberMatches(fileMatches);
       return serializeMatches(fileMatches);
     }
@@ -3342,22 +3291,17 @@ void app.whenReady().then(async () => {
           (group as SearchMatch[]).filter((match) => !aliasIds.has(match.id)),
         ),
       ],
-      36,
+      200,
     );
     // Uniformly flag any pinned id and apply a modest boost. Apps already carry
     // the flag + boost from searchApps, so skip them to keep a single +250.
-    const matches = merged.map((match) => {
+    const scored = merged.map((match) => {
       const pinnedBoost = pinnedIds.has(match.id) && !match.pinned ? 250 : 0;
       const pinned = match.pinned || pinnedIds.has(match.id);
-      const score = match.score + pinnedBoost + usage.boost(match.id);
+      const score = match.score + pinnedBoost;
       return pinnedBoost || score !== match.score ? { ...match, pinned, score } : match;
     });
-    matches.sort(
-      (left, right) =>
-        right.score - left.score ||
-        left.title.length - right.title.length ||
-        left.title.localeCompare(right.title),
-    );
+    const matches = rankSearchMatches(scored, (id) => usage.boost(id), 36);
     rememberMatches(matches);
     const serialized = await serializeMatches(matches);
     stage("icons");
@@ -3366,11 +3310,20 @@ void app.whenReady().then(async () => {
       diagLog(
         "search",
         `slow search ${totalMs} ms (len=${input.type === "text" ? input.data.length : input.type}` +
-          ` waitIcons=${iconsWaitMs} ${stages.join(" ")} apps=${applications.length}` +
+          ` ${stages.join(" ")} apps=${applications.length}` +
           ` results=${matches.length}${applicationsRebuild ? " rebuilding" : ""})`,
       );
     }
     return serialized;
+  });
+
+  // Renderer timing reports contain only stage names, durations and counts.
+  // Keep them in search.log beside main-process stalls and slow searches so a
+  // user report can distinguish an IPC wait from renderer DOM/paint work.
+  ipcMain.on("launcher:search-diagnostic", (event, raw: unknown) => {
+    if (!launcher || event.sender !== launcher.webContents) return;
+    const message = rendererSearchDiagnostic(raw);
+    if (message) diagLog("search", message);
   });
 
   ipcMain.handle("launcher:execute", async (_event, id: string) => {
@@ -3382,16 +3335,14 @@ void app.whenReady().then(async () => {
   // Runs a result from the launcher or from a bound global hotkey (in which
   // case the launcher is not visible and the return value is only logged).
   async function runMatch(match: SearchMatch): Promise<unknown> {
-    // Record usage before acting, except for non-actionable status results.
-    const nonActionable =
-      match.kind === "builtin" &&
-      (match.action === "info" ||
-        match.action === "file-indexing" ||
-        match.action === "clipboard-paste" ||
-        match.action === "clipboard-candidate");
-    if (!nonActionable) {
-      usage.record(match.id);
-    }
+    const result = await executeMatch(match);
+    // Search and preview never call this path. Persist only after the action has
+    // completed successfully, and key solely by the stable result id.
+    if (shouldRecordUsage(match, result)) usage.record(match.id);
+    return result;
+  }
+
+  async function executeMatch(match: SearchMatch): Promise<unknown> {
     if (match.kind === "file" || match.kind === "app") {
       if (isStaleTarget(match.path)) {
         return { removed: match.id, message: pruneStaleMatch(match) };
@@ -3485,10 +3436,6 @@ void app.whenReady().then(async () => {
         }
         throw new Error("未知的剪贴板操作");
       }
-      if (match.action === "plain-text-paste") {
-        const result = await pastePlainText();
-        return { ...result, hide: result.ok };
-      }
       if (match.action === "port-kill") {
         // Two Enters on the same row: the first arms, the second ends it. The
         // state lives here so typing elsewhere cannot leave a kill armed.
@@ -3535,8 +3482,8 @@ void app.whenReady().then(async () => {
         return { ok: true, message: `外网 IP ${result.ip} 已复制` };
       }
       if (match.action === "phrase-paste") {
-        await pastePhrase(match.payload ?? "");
-        return { hide: true };
+        const ok = await pastePhrase(match.payload ?? "");
+        return { ok, hide: true };
       }
       if (match.action === "web-open") {
         const url = match.payload ?? "";
@@ -3653,19 +3600,23 @@ void app.whenReady().then(async () => {
         launcher?.hide();
         await new Promise((resolve) => setTimeout(resolve, 80));
         try {
-          await helper.focusWindow(BigInt(match.payload ?? "0"));
-        } catch {
-          // The target window may have closed, or Windows denied the switch.
+          const focused = await helper.focusWindow(BigInt(match.payload ?? "0"));
+          return focused
+            ? true
+            : { ok: false, message: "窗口可能已关闭或系统拒绝切换" };
+        } catch (error) {
+          return {
+            ok: false,
+            message: error instanceof Error ? error.message : "窗口可能已关闭或系统拒绝切换",
+          };
         }
-        return true;
       }
       if (match.action === "toggle-topmost") {
         // The launcher stays open; the renderer shows the message and re-searches.
         return toggleWindowTopmost(match.payload);
       }
       if (match.action === "system") {
-        await runSystemCommand(match.payload ?? "");
-        return true;
+        return runSystemCommand(match.payload ?? "");
       }
       if (match.action === "settings" || match.action === "plugins") {
         if (launcher && !launcher.isVisible()) summonLauncher();
@@ -3972,7 +3923,6 @@ void app.whenReady().then(async () => {
         { hotkey: current.screenshotHotkey, label: "截图" },
         { hotkey: current.topmostHotkey, label: "窗口置顶" },
         { hotkey: current.clipboardEnabled ? current.clipboardHotkey : "", label: "剪贴板历史" },
-        { hotkey: current.plainTextPasteHotkey, label: "粘贴为纯文本" },
         { hotkey: current.superPanelHotkey, label: "超级面板" },
       ]);
       if (problem) return { ok: false, message: problem };
@@ -4005,6 +3955,16 @@ void app.whenReady().then(async () => {
     const fast = readClipboardFileNameW();
     if (fast.length > 0) return fast;
     return readClipboardFileDropList();
+  });
+  ipcMain.handle("launcher:copy-plain-text", async (event, rawText: unknown) => {
+    if (!launcher || event.sender !== launcher.webContents) return { ok: false, message: "无效的复制请求" };
+    const text = typeof rawText === "string" ? rawText : "";
+    if (!text || text.length > 5_000_000) return { ok: false, message: "没有可复制的文本" };
+    const result = await clipboardHistory.writeText(text);
+    if (!result.ok && Notification.isSupported()) {
+      new Notification({ title: "Dockwisp 复制", body: result.message ?? "复制失败" }).show();
+    }
+    return plainTextCopyFeedback(result);
   });
 
   // Open / reveal a converted output file from the launcher result toast. Only
@@ -4062,7 +4022,6 @@ void app.whenReady().then(async () => {
     registeredScreenshotHotkey,
     registeredTopmostHotkey,
     registeredClipboardHotkey,
-    registeredPlainTextHotkey,
     registeredSuperPanelHotkey,
     failedBindingHotkeys,
     pluginErrors: registry.getErrors(),
@@ -4084,7 +4043,6 @@ void app.whenReady().then(async () => {
         registeredScreenshotHotkey,
         registeredTopmostHotkey,
         registeredClipboardHotkey,
-        registeredPlainTextHotkey,
         registeredSuperPanelHotkey,
         failedBindingHotkeys,
         hotkeyConflict,
@@ -4097,14 +4055,16 @@ void app.whenReady().then(async () => {
       previous.topmostHotkey !== next.topmostHotkey ||
       previous.clipboardHotkey !== next.clipboardHotkey ||
       previous.clipboardEnabled !== next.clipboardEnabled ||
-      previous.plainTextPasteHotkey !== next.plainTextPasteHotkey ||
       previous.superPanelHotkey !== next.superPanelHotkey ||
       JSON.stringify(previous.shortcutBindings) !== JSON.stringify(next.shortcutBindings)
     ) {
       await applyHotkeys(next, helper, helperReady);
     }
     if (previous.launchAtLogin !== next.launchAtLogin) applyLoginSetting(next);
-    if (previous.rightLongPressSuperPanel !== next.rightLongPressSuperPanel) applyRightLongPress(next);
+    if (
+      previous.rightLongPressSuperPanel !== next.rightLongPressSuperPanel ||
+      previous.rightLongPressMs !== next.rightLongPressMs
+    ) applyRightLongPress(next);
     if (previous.theme !== next.theme) {
       videoEditor.sendTheme();
       broadcastToolTheme();
@@ -4115,7 +4075,6 @@ void app.whenReady().then(async () => {
       registeredScreenshotHotkey,
       registeredTopmostHotkey,
       registeredClipboardHotkey,
-      registeredPlainTextHotkey,
       registeredSuperPanelHotkey,
       failedBindingHotkeys,
     };

@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtempSync } from "node:fs";
+import { mkdtempSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -123,16 +123,24 @@ test("defaults and normalizes topmost hotkey", () => {
   assert.equal(new SettingsStore(root).get().topmostHotkey, "Ctrl+Alt+T");
 });
 
-test("defaults and normalizes the plain-text paste hotkey", () => {
+test("ignores the removed plain-text hotkey in old settings", () => {
   const root = mkdtempSync(path.join(os.tmpdir(), "dockwisp-plaintext-"));
-  const settings = new SettingsStore(root);
-  assert.equal(settings.get().plainTextPasteHotkey, "", "默认不绑定");
-  settings.update({ plainTextPasteHotkey: "  Ctrl+Alt+V  " });
-  assert.equal(new SettingsStore(root).get().plainTextPasteHotkey, "Ctrl+Alt+V");
-  settings.update({ plainTextPasteHotkey: "   " });
-  assert.equal(new SettingsStore(root).get().plainTextPasteHotkey, "");
-  settings.update({ plainTextPasteHotkey: 42 as never });
-  assert.equal(new SettingsStore(root).get().plainTextPasteHotkey, "");
+  const oldTarget = {
+    id: "builtin:plain-text-paste",
+    kind: "builtin",
+    title: "粘贴为纯文本",
+    subtitle: "旧入口",
+    action: "plain-text-paste",
+  };
+  writeFileSync(path.join(root, "settings.json"), JSON.stringify({
+    plainTextPasteHotkey: "Ctrl+Alt+V",
+    pinnedMatches: [oldTarget],
+    shortcutBindings: [{ id: oldTarget.id, alias: "pt", hotkey: "Ctrl+Alt+V", target: oldTarget }],
+  }));
+  const loaded = new SettingsStore(root).get() as unknown as Record<string, unknown>;
+  assert.equal("plainTextPasteHotkey" in loaded, false);
+  assert.deepEqual(loaded.pinnedMatches, []);
+  assert.deepEqual(loaded.shortcutBindings, []);
 });
 
 test("persists valid launcher position and rejects invalid", () => {

@@ -168,19 +168,6 @@ export const BUILTIN_FEATURES: BuiltinFeature[] = [
     title: "本机 IP 信息",
     keywords: ["ip", "ip地址", "本机ip", "内网ip", "网卡", "网卡信息", "ipconfig", "mac地址"],
   },
-  {
-    id: "builtin:plain-text-paste",
-    title: "粘贴为纯文本",
-    keywords: [
-      "粘贴为纯文本",
-      "纯文本粘贴",
-      "粘贴纯文本",
-      "去格式粘贴",
-      "无格式粘贴",
-      "plain text",
-      "paste plain",
-    ],
-  },
 ];
 
 /** Precompute the search forms for every title + keyword once at load time. */

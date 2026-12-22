@@ -284,7 +284,7 @@ export class ScreenshotController {
     void this.capture(token, hideLauncher, recordIntent, pickMode).catch((error) => {
       this.dropPick(true);
       dialog.showErrorBox(
-        "截图失败",
+        pickMode === "color" ? "屏幕取色失败" : pickMode === "qr" ? "屏幕识别失败" : "截图失败",
         error instanceof Error ? error.message : String(error),
       );
     });
@@ -582,6 +582,7 @@ export class ScreenshotController {
    * data URL when the helper is unavailable or fails.
    */
   private async captureDisplay(display: Electron.Display): Promise<CaptureOutput> {
+    let nativeFailure = "";
     if (this.helper) {
       try {
         // DIP bounds → physical pixels for the target display.
@@ -599,10 +600,12 @@ export class ScreenshotController {
             width: result.width,
             height: result.height,
             native: true,
-            detail: `blt=${blt} dib=${dib} pipe=${send} helper=${total}`,
+            detail: `mode=${result.mode} blt=${blt} dib=${dib} pipe=${send} helper=${total}`,
           };
         }
-      } catch {
+        nativeFailure = "原生截图返回空结果";
+      } catch (error) {
+        nativeFailure = error instanceof Error ? error.message : String(error);
         // Fall through to desktopCapturer.
       }
     }
@@ -612,23 +615,39 @@ export class ScreenshotController {
       width: Math.round(display.size.width * display.scaleFactor),
       height: Math.round(display.size.height * display.scaleFactor),
     };
-    const sources = await desktopCapturer.getSources({
-      types: ["screen"],
-      thumbnailSize,
-      fetchWindowIcons: false,
-    });
-    if (sources.length === 0) throw new Error("没有可用的屏幕捕获源");
+    let sources: Electron.DesktopCapturerSource[];
+    try {
+      sources = await desktopCapturer.getSources({
+        types: ["screen"],
+        thumbnailSize,
+        fetchWindowIcons: false,
+      });
+    } catch (error) {
+      const fallbackFailure = error instanceof Error ? error.message : String(error);
+      throw new Error(
+        `无法捕获远程桌面画面。原生捕获：${nativeFailure || "不可用"}；系统回退：${fallbackFailure}`,
+      );
+    }
+    if (sources.length === 0) {
+      throw new Error(
+        `无法捕获远程桌面画面。原生捕获：${nativeFailure || "不可用"}；系统回退：没有可用的屏幕捕获源`,
+      );
+    }
     const source =
       sources.find((item) => item.display_id === String(display.id)) ?? sources[0];
     const thumbnail = source.thumbnail;
-    if (thumbnail.isEmpty()) throw new Error("屏幕捕获返回空图像");
+    if (thumbnail.isEmpty()) {
+      throw new Error(
+        `无法捕获远程桌面画面。原生捕获：${nativeFailure || "不可用"}；系统回退：屏幕捕获返回空图像`,
+      );
+    }
     const size = thumbnail.getSize();
     return {
       imageUrl: `data:image/jpeg;base64,${thumbnail.toJPEG(90).toString("base64")}`,
       width: size.width,
       height: size.height,
       native: false,
-      detail: "",
+      detail: nativeFailure ? `fallback=desktopCapturer nativeError=${nativeFailure}` : "fallback=desktopCapturer",
     };
   }
 

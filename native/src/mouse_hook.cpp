@@ -669,6 +669,7 @@ struct CaptureStats {
   long long blt_ms = 0;
   long long dib_ms = 0;
   long long send_ms = 0;
+  bool without_capture_blt = false;
 };
 
 long long elapsed_ms(std::chrono::steady_clock::time_point since) {
@@ -741,7 +742,16 @@ bool capture_screen_to_pipe(long x, long y, long width, long height, const std::
   std::vector<uint8_t> pixels;
   if (memory_dc && bitmap) {
     HGDIOBJ previous = SelectObject(memory_dc, bitmap);
-    if (BitBlt(memory_dc, 0, 0, width, height, screen_dc, x, y, SRCCOPY | CAPTUREBLT)) {
+    // CAPTUREBLT asks GDI to include layered windows, but some RDP display
+    // drivers reject that raster operation. Retry plain SRCCOPY before the
+    // main process falls back to Chromium capture.
+    BOOL copied = BitBlt(memory_dc, 0, 0, width, height, screen_dc, x, y,
+                         SRCCOPY | CAPTUREBLT);
+    if (!copied && is_remote_session()) {
+      copied = BitBlt(memory_dc, 0, 0, width, height, screen_dc, x, y, SRCCOPY);
+      stats.without_capture_blt = copied != FALSE;
+    }
+    if (copied) {
       stats.blt_ms = elapsed_ms(started);
       started = std::chrono::steady_clock::now();
       BITMAPINFO info{};
@@ -1157,6 +1167,14 @@ LRESULT CALLBACK mouse_proc(int code, WPARAM event, LPARAM data) {
 }
 
 LRESULT CALLBACK keyboard_proc(int code, WPARAM event, LPARAM data) {
+  if (code == HC_ACTION &&
+      (event == WM_KEYDOWN || event == WM_SYSKEYDOWN) &&
+      right_state == RightPress::pending) {
+    // A keyboard chord while the right button is held is an ordinary combined
+    // input gesture, not a long-press summon. Replay the held button down and
+    // let both inputs continue normally.
+    release_right_press();
+  }
   if (code == HC_ACTION && launcher_hotkey_enabled) {
     const auto* info = reinterpret_cast<KBDLLHOOKSTRUCT*>(data);
     const bool is_space = info->vkCode == VK_SPACE;
@@ -1590,7 +1608,7 @@ void command_loop() {
       } catch (...) {
         threshold = 0;
       }
-      right_long_press_ms = threshold == 0 ? 0 : std::clamp<UINT>(threshold, 150, 3000);
+      right_long_press_ms = threshold == 0 ? 0 : std::clamp<UINT>(threshold, 1000, 5000);
       respond(id, true);
     } else if (command == "focus") {
       HWND window = nullptr;
@@ -1632,8 +1650,10 @@ void command_loop() {
         if (capture_screen_to_pipe(x, y, width, height, pipe_name, stats, error)) {
           std::ostringstream fields;
           fields << "\"width\":" << width << ",\"height\":" << height
-                 << ",\"bltMs\":" << stats.blt_ms << ",\"dibMs\":" << stats.dib_ms
-                 << ",\"sendMs\":" << stats.send_ms;
+                  << ",\"bltMs\":" << stats.blt_ms << ",\"dibMs\":" << stats.dib_ms
+                  << ",\"sendMs\":" << stats.send_ms
+                  << ",\"captureMode\":\""
+                  << (stats.without_capture_blt ? "srccopy-rdp" : "captureblt") << "\"";
           respond(id, true, fields.str());
         } else {
           respond(id, false, "\"error\":\"" + json_escape(error) + "\"");

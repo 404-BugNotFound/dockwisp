@@ -183,7 +183,7 @@ export interface BuiltinMatch {
     | "port-kill"
     | "ip-search"
     | "ip-public"
-    | "plain-text-paste"
+    | "plain-text-copy"
     | "tool";
   title: string;
   subtitle: string;

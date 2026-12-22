@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtempSync } from "node:fs";
+import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -8,6 +8,8 @@ import {
   formatJsonSelection,
   linkFromText,
   RIGHT_LONG_PRESS_MS,
+  RIGHT_LONG_PRESS_MAX_MS,
+  RIGHT_LONG_PRESS_MIN_MS,
   rightLongPressThreshold,
   superPanelModel,
   urlDecoded,
@@ -31,13 +33,68 @@ test("long right-press is off by default and only true turns it on", () => {
   const root = mkdtempSync(path.join(os.tmpdir(), "dockwisp-rclick-"));
   const settings = new SettingsStore(root);
   assert.equal(settings.get().rightLongPressSuperPanel, false);
-  assert.equal(rightLongPressThreshold(settings.get().rightLongPressSuperPanel), 0, "关闭时钩子不拦右键");
+  assert.equal(settings.get().rightLongPressMs, 2_000);
+  assert.equal(rightLongPressThreshold(settings.get().rightLongPressSuperPanel, settings.get().rightLongPressMs), 0, "关闭时钩子不拦右键");
   settings.update({ rightLongPressSuperPanel: true });
   assert.equal(new SettingsStore(root).get().rightLongPressSuperPanel, true);
   assert.equal(rightLongPressThreshold(true), RIGHT_LONG_PRESS_MS);
-  assert.equal(RIGHT_LONG_PRESS_MS, 350);
+  assert.equal(RIGHT_LONG_PRESS_MS, 2_000);
+  assert.equal(RIGHT_LONG_PRESS_MIN_MS, 1_000);
+  assert.equal(RIGHT_LONG_PRESS_MAX_MS, 5_000);
+  settings.update({ rightLongPressMs: 5_000 });
+  assert.equal(new SettingsStore(root).get().rightLongPressMs, 5_000);
+  assert.equal(rightLongPressThreshold(true, 5_000), 5_000);
+  settings.update({ rightLongPressMs: 999 });
+  assert.equal(new SettingsStore(root).get().rightLongPressMs, 1_000);
+  settings.update({ rightLongPressMs: 9_999 });
+  assert.equal(new SettingsStore(root).get().rightLongPressMs, 5_000);
   settings.update({ rightLongPressSuperPanel: "yes" as never });
   assert.equal(new SettingsStore(root).get().rightLongPressSuperPanel, false);
+});
+
+test("v0.4.0 right-click setting migrates with the new two-second threshold", () => {
+  const root = mkdtempSync(path.join(os.tmpdir(), "dockwisp-rclick-legacy-"));
+  writeFileSync(
+    path.join(root, "settings.json"),
+    JSON.stringify({ rightLongPressSuperPanel: true }),
+  );
+  const loaded = new SettingsStore(root).get();
+  assert.equal(loaded.rightLongPressSuperPanel, true);
+  assert.equal(loaded.rightLongPressMs, 2_000);
+  assert.equal(rightLongPressThreshold(loaded.rightLongPressSuperPanel, loaded.rightLongPressMs), 2_000);
+});
+
+test("RDP screen capture retries natively and keeps the system fallback error visible", () => {
+  const nativeSource = readFileSync(
+    path.join(process.cwd(), "native/src/mouse_hook.cpp"),
+    "utf8",
+  );
+  const controllerSource = readFileSync(
+    path.join(process.cwd(), "src/main/screenshot-controller.ts"),
+    "utf8",
+  );
+  assert.match(nativeSource, /SM_REMOTESESSION/);
+  assert.match(nativeSource, /SRCCOPY/);
+  assert.match(nativeSource, /srccopy-rdp/);
+  assert.match(nativeSource, /event == WM_KEYDOWN \|\| event == WM_SYSKEYDOWN/);
+  assert.match(nativeSource, /right_state == RightPress::pending/);
+  assert.match(nativeSource, /release_right_press\(\)/);
+  assert.match(controllerSource, /desktopCapturer\.getSources/);
+  assert.match(controllerSource, /原生捕获：/);
+  assert.match(controllerSource, /系统回退：/);
+  assert.match(controllerSource, /系统回退：没有可用的屏幕捕获源/);
+  assert.match(controllerSource, /系统回退：屏幕捕获返回空图像/);
+});
+
+test("super panel rechecks blur after the RDP activation grace period", () => {
+  const source = readFileSync(
+    path.join(process.cwd(), "src/main/super-panel-controller.ts"),
+    "utf8",
+  );
+  assert.match(source, /const remaining = this\.blurCloseArmedAt - Date\.now\(\)/);
+  assert.match(source, /this\.blurCloseTimer = setTimeout\(\(\) => \{/);
+  assert.match(source, /window\.isVisible\(\)[\s\S]*?!window\.isFocused\(\)/);
+  assert.match(source, /private hide\(\): void \{[\s\S]*?clearTimeout\(this\.blurCloseTimer\)/);
 });
 
 const types = (model: ReturnType<typeof superPanelModel>) => model?.actions.map((action) => action.type) ?? [];

@@ -31,12 +31,15 @@ export class SuperPanelController {
   private point: Electron.Point = { x: 0, y: 0 };
   private busy = false;
   private readonly blurBound = new WeakSet<BrowserWindow>();
+  private blurCloseArmedAt = 0;
+  private blurCloseTimer: NodeJS.Timeout | null = null;
 
   constructor(
     private readonly helper: MouseHelper,
     private readonly settings: SettingsStore,
     private readonly runner: SuperActionRunner,
     private readonly focusNative: (window: BrowserWindow) => void,
+    private readonly diagnostic: (message: string) => void = () => undefined,
   ) {
     this.panel = new SingleToolWindow({
       page: "superpanel",
@@ -74,11 +77,18 @@ export class SuperPanelController {
 
   /** Hotkey entry point: read the selection and show the panel at the cursor. */
   async summon(): Promise<void> {
-    if (this.busy) return;
+    if (this.busy) {
+      this.diagnostic("summon ignored: capture already in progress");
+      return;
+    }
     this.busy = true;
     try {
       this.point = screen.getCursorScreenPoint();
-      const content = await captureSelection(this.helper).catch(() => null);
+      this.diagnostic(`summon start cursor=${this.point.x},${this.point.y}`);
+      const content = await captureSelection(this.helper, (stage) => this.diagnostic(stage)).catch((error) => {
+        this.diagnostic(`selection failed: ${error instanceof Error ? error.message : String(error)}`);
+        return null;
+      });
       const webShortcuts = this.settings.get().webShortcuts;
       // A selected path is checked asynchronously: existsSync on an offline
       // network share would freeze the main thread.
@@ -87,6 +97,11 @@ export class SuperPanelController {
         model = superPanelModel(content, { webShortcuts, pathExists: () => false });
       }
       this.model = model;
+      this.diagnostic(
+        model
+          ? `selection ready subject=${model.subject} actions=${model.actions.length}`
+          : "selection empty; showing diagnostic panel",
+      );
       this.show();
     } finally {
       this.busy = false;
@@ -108,9 +123,41 @@ export class SuperPanelController {
     const window = existing ?? this.panel.open(state);
     window.setBounds({ x, y, width: WIDTH, height });
     window.setAlwaysOnTop(true, "pop-up-menu");
+    // RDP can report a transient blur while Electron and the native helper are
+    // transferring foreground activation. Do not let that hide the panel
+    // before its first painted/focused frame can be seen.
+    if (this.blurCloseTimer) {
+      clearTimeout(this.blurCloseTimer);
+      this.blurCloseTimer = null;
+    }
+    this.blurCloseArmedAt = Date.now() + 600;
     if (!this.blurBound.has(window)) {
       this.blurBound.add(window);
-      window.on("blur", () => this.hide());
+      window.on("blur", () => {
+        const remaining = this.blurCloseArmedAt - Date.now();
+        if (remaining <= 0) {
+          this.hide();
+          return;
+        }
+        // A blur inside the activation grace period may be RDP transferring
+        // focus, or a real click away. Recheck once the grace period expires so
+        // a genuine outside click cannot leave the always-on-top panel behind.
+        this.diagnostic("deferred blur during activation");
+        if (this.blurCloseTimer) clearTimeout(this.blurCloseTimer);
+        this.blurCloseTimer = setTimeout(() => {
+          this.blurCloseTimer = null;
+          if (
+            this.panel.current === window &&
+            !window.isDestroyed() &&
+            window.isVisible() &&
+            !window.isFocused()
+          ) {
+            this.diagnostic("panel remained blurred after activation; hiding");
+            this.hide();
+          }
+        }, remaining);
+        this.blurCloseTimer.unref?.();
+      });
     }
     if (existing) {
       window.show();
@@ -119,9 +166,14 @@ export class SuperPanelController {
     } else {
       window.once("show", () => this.focusNative(window));
     }
+    this.diagnostic(`panel shown bounds=${x},${y},${WIDTH},${height}`);
   }
 
   private hide(): void {
+    if (this.blurCloseTimer) {
+      clearTimeout(this.blurCloseTimer);
+      this.blurCloseTimer = null;
+    }
     const window = this.panel.current;
     if (window && window.isVisible()) window.hide();
   }

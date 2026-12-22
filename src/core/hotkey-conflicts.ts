@@ -19,7 +19,6 @@ export interface HotkeySettings {
   topmostHotkey: string;
   clipboardEnabled: boolean;
   clipboardHotkey: string;
-  plainTextPasteHotkey: string;
   superPanelHotkey: string;
   shortcutBindings: Array<{ id: string; hotkey: string; target: { title?: string } }>;
 }
@@ -35,7 +34,6 @@ export function appHotkeySlots(settings: HotkeySettings): HotkeySlot[] {
       label: "剪贴板历史",
       hotkey: settings.clipboardEnabled === false ? "" : (settings.clipboardHotkey ?? ""),
     },
-    { id: "plainText", label: "粘贴为纯文本", hotkey: settings.plainTextPasteHotkey ?? "" },
     { id: "superPanel", label: "超级面板", hotkey: settings.superPanelHotkey ?? "" },
     ...(settings.shortcutBindings ?? []).map((binding) => ({
       id: `binding:${binding.id}`,

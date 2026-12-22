@@ -1,9 +1,9 @@
 import assert from "node:assert/strict";
-import { mkdtempSync } from "node:fs";
+import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
-import { UsageStore } from "../src/main/usage-store";
+import { shouldRecordUsage, UsageStore } from "../src/main/usage-store";
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 
@@ -60,4 +60,46 @@ test("persists across instances and caps entries at 1000", () => {
   // The 200 oldest entries were evicted; the newest survive.
   assert.equal(reopened.boost("id:0", base), 0);
   assert.ok(reopened.boost("id:1199", base + 1_199) > 0);
+});
+
+test("drops legacy file and transient window ids on upgrade", () => {
+  const root = mkdtempSync(path.join(os.tmpdir(), "dockwisp-usage-legacy-"));
+  const filePath = path.join(root, "usage.json");
+  const now = Date.now();
+  const fileId = `file:${"a".repeat(40)}`;
+  writeFileSync(filePath, JSON.stringify({
+    [fileId]: { count: 9, lastUsed: now },
+    "window:123456": { count: 4, lastUsed: now },
+    "topmost:987654": { count: 2, lastUsed: now },
+    "app:kept": { count: 3, lastUsed: now },
+  }));
+  const store = new UsageStore(filePath);
+  assert.equal(store.boost(fileId, now), 0);
+  assert.equal(store.boost("window:123456", now), 0);
+  assert.equal(store.boost("topmost:987654", now), 0);
+  assert.ok(store.boost("app:kept", now) > 0);
+  store.record(fileId, now);
+  store.record("window:123456", now);
+  store.flush();
+  const persisted = JSON.parse(readFileSync(filePath, "utf8")) as Record<string, unknown>;
+  assert.deepEqual(Object.keys(persisted), ["app:kept"]);
+});
+
+test("records only completed successful actions", () => {
+  assert.equal(shouldRecordUsage({ kind: "app" }, true), true);
+  assert.equal(shouldRecordUsage({ kind: "app" }, { ok: false }), false);
+  assert.equal(shouldRecordUsage({ kind: "app" }, { removed: "app:gone" }), false);
+  assert.equal(shouldRecordUsage({ kind: "builtin", action: "port-kill" }, { ok: true, armed: true }), false);
+  assert.equal(shouldRecordUsage({ kind: "builtin", action: "info" }, true), false);
+  assert.equal(shouldRecordUsage({ kind: "builtin", action: "clipboard-paste" }, { ok: true }), false);
+  assert.equal(shouldRecordUsage({ kind: "file" }, true), false);
+  assert.equal(shouldRecordUsage({ kind: "builtin", action: "focus-window" }, true), false);
+  assert.equal(shouldRecordUsage({ kind: "builtin", action: "copy" }, false), false);
+});
+
+test("system commands propagate cancellation and launch failure to usage tracking", () => {
+  const source = readFileSync(path.join(process.cwd(), "src/main/index.ts"), "utf8");
+  assert.match(source, /runSystemCommand = async \(commandId: string\): Promise<boolean>/);
+  assert.match(source, /if \(result\.response !== 1\) return false/);
+  assert.match(source, /if \(match\.action === "system"\) \{\s*return runSystemCommand/);
 });

@@ -42,12 +42,12 @@ export interface AppSettings {
   clipboardEnabled: boolean;
   /** Opens the clipboard history; empty disables the hotkey. */
   clipboardHotkey: string;
-  /** Global hotkey that converts the clipboard to plain text and pastes it. */
-  plainTextPasteHotkey: string;
   /** Opens the super panel for the current selection; empty disables it. */
   superPanelHotkey: string;
   /** Holding the right mouse button opens the super panel (off by default). */
   rightLongPressSuperPanel: boolean;
+  /** Long right-press threshold, persisted in milliseconds. */
+  rightLongPressMs: number;
   /** Text snippets pasted by abbreviation or title. */
   quickPhrases: QuickPhrase[];
   /** "bd 关键词"-style web searches; unset in old files means the defaults. */
@@ -81,10 +81,9 @@ export const DEFAULT_SETTINGS: AppSettings = {
   ffmpegPath: "",
   clipboardEnabled: true,
   clipboardHotkey: "Alt+V",
-  // Unbound by default: pasting as plain text is a deliberate choice.
-  plainTextPasteHotkey: "",
   superPanelHotkey: "Ctrl+Alt+Space",
   rightLongPressSuperPanel: false,
+  rightLongPressMs: 2_000,
   quickPhrases: [],
   webShortcuts: DEFAULT_WEB_SHORTCUTS,
   shortcutBindings: [],
@@ -100,6 +99,8 @@ function normalizePinnedMatch(value: unknown): PinnedMatch | null {
   if (!value || typeof value !== "object") return null;
   const raw = value as Record<string, unknown>;
   if (typeof raw.id !== "string" || typeof raw.kind !== "string") return null;
+  // Removed in 0.4.x: do not resurrect its old pinned row or shortcut binding.
+  if (raw.id === "builtin:plain-text-paste") return null;
   if (!PINNED_KINDS.has(raw.kind as PinnedMatch["kind"])) return null;
   const match: PinnedMatch = {
     id: raw.id,
@@ -227,15 +228,15 @@ function normalizeSettings(value: Partial<AppSettings>): AppSettings {
       typeof value.clipboardHotkey === "string"
         ? value.clipboardHotkey.trim()
         : DEFAULT_SETTINGS.clipboardHotkey,
-    plainTextPasteHotkey:
-      typeof value.plainTextPasteHotkey === "string"
-        ? value.plainTextPasteHotkey.trim()
-        : DEFAULT_SETTINGS.plainTextPasteHotkey,
     superPanelHotkey:
       typeof value.superPanelHotkey === "string"
         ? value.superPanelHotkey.trim()
         : DEFAULT_SETTINGS.superPanelHotkey,
     rightLongPressSuperPanel: value.rightLongPressSuperPanel === true,
+    rightLongPressMs:
+      typeof value.rightLongPressMs === "number" && Number.isFinite(value.rightLongPressMs)
+        ? Math.min(5_000, Math.max(1_000, Math.round(value.rightLongPressMs)))
+        : DEFAULT_SETTINGS.rightLongPressMs,
     quickPhrases: normalizeQuickPhrases(value.quickPhrases),
     webShortcuts: normalizeWebShortcuts(value.webShortcuts),
     shortcutBindings: normalizeShortcutBindings(value.shortcutBindings),
