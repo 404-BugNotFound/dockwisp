@@ -4,6 +4,7 @@ import { CommandType, PinnedMatch, SearchInput } from "../core/types";
 import { normalizeQuickPhrases, type QuickPhrase } from "../core/quick-phrases";
 import { DEFAULT_WEB_SHORTCUTS, normalizeWebShortcuts, type WebShortcut } from "../core/web-shortcuts";
 import { SHORTCUT_BINDING_LIMIT, type ShortcutBinding } from "../core/shortcut-bindings";
+import { normalizeColorFormatKey, type ColorFormatKey } from "../core/color-format";
 
 export interface TranslationSettings {
   provider: "mymemory" | "libretranslate";
@@ -54,6 +55,8 @@ export interface AppSettings {
   webShortcuts: WebShortcut[];
   /** Aliases and global hotkeys bound to launcher results. */
   shortcutBindings: ShortcutBinding[];
+  /** Format a single eyedropper click copies. */
+  colorCopyFormat: ColorFormatKey;
 }
 
 export const DEFAULT_SETTINGS: AppSettings = {
@@ -87,6 +90,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
   quickPhrases: [],
   webShortcuts: DEFAULT_WEB_SHORTCUTS,
   shortcutBindings: [],
+  colorCopyFormat: "hex",
 };
 
 const THEME_VALUES = new Set<ThemePreference>(["system", "light", "dark"]);
@@ -240,6 +244,7 @@ function normalizeSettings(value: Partial<AppSettings>): AppSettings {
     quickPhrases: normalizeQuickPhrases(value.quickPhrases),
     webShortcuts: normalizeWebShortcuts(value.webShortcuts),
     shortcutBindings: normalizeShortcutBindings(value.shortcutBindings),
+    colorCopyFormat: normalizeColorFormatKey(value.colorCopyFormat),
   };
 }
 

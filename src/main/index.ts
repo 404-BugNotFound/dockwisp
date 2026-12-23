@@ -80,6 +80,7 @@ import {
 import { HostsController } from "./hosts-controller";
 import { DiffController } from "./diff-controller";
 import { ToolsController } from "./tools-controller";
+import { EyedropperController } from "./eyedropper-controller";
 import { SuperPanelController, type SuperPanelTrigger } from "./super-panel-controller";
 import { rightLongPressThreshold } from "../core/super-panel";
 import { isProcessableImage } from "./file-actions";
@@ -1897,7 +1898,8 @@ void app.whenReady().then(async () => {
   const helper = new MouseHelper(
     MouseHelper.resolveExecutable(app.isPackaged, process.resourcesPath),
   );
-  const helperStarted = helper.start();
+  // The smoke test must not install global input hooks on the user's desktop.
+  const helperStarted = helper.start(smokeTest ? ["--dry-run"] : []);
   const helperReady = helperStarted && (await helper.waitUntilReady());
   const focusLauncher = (): Promise<unknown> | undefined => {
     if (!launcher || launcher.isDestroyed()) return undefined;
@@ -2717,7 +2719,8 @@ void app.whenReady().then(async () => {
   const convertController = new ConvertController(settingsStore);
   const translateWindow = new TranslateWindowController(settingsStore);
   const lanTransfer = new LanTransferController(settingsStore);
-  const tools = new ToolsController(settingsStore, screenshotController);
+  const eyedropper = new EyedropperController(helper);
+  const tools = new ToolsController(settingsStore, screenshotController, eyedropper);
   const openTool = (id: string, text = ""): boolean => {
     switch (id) {
       case "color-picker":
@@ -4262,8 +4265,81 @@ void app.whenReady().then(async () => {
       "({ query: Boolean(document.querySelector('#query')), settings: Boolean(document.querySelector('#settings')) })",
       true,
     );
+    // 逐页点击侧栏打开 12 个设置分类页，收集每个页面的脚本/预加载/渲染进程错误。
+    const settingsPageOrder = [
+      "general", "hotkeys", "translation", "clipboard", "record", "content",
+      "phrases", "web", "bindings", "plugins", "toggles", "about",
+    ];
+    const settingsPageErrors = new Map<string, string[]>();
+    let currentSettingsPage = "general";
+    const recordSettingsError = (message: string): void => {
+      const list = settingsPageErrors.get(currentSettingsPage) ?? [];
+      list.push(message);
+      settingsPageErrors.set(currentSettingsPage, list);
+    };
+    const contents = launcher.webContents;
+    contents.on("console-message", (details) => {
+      if (details.level !== "error") return;
+      const source = details.sourceId
+        ? `${path.basename(details.sourceId.split(/[?#]/, 1)[0])}:${details.lineNumber}`
+        : "";
+      recordSettingsError(`${source ? `${source} ` : ""}${details.message}`);
+    });
+    contents.on("preload-error", (_event, preloadPath, error) => {
+      recordSettingsError(`preload ${path.basename(preloadPath)}: ${error.message}`);
+    });
+    contents.on("render-process-gone", (_event, details) => {
+      recordSettingsError(`renderer gone: ${details.reason} exitCode=${details.exitCode}`);
+    });
+    await contents.executeJavaScript('openSettings("settings")', true).catch((error: unknown) => {
+      recordSettingsError(error instanceof Error ? error.message : String(error));
+    });
+    await new Promise((resolve) => setTimeout(resolve, 220));
+    const settingsPages: { page: string; navOk: boolean; contentOk: boolean; errors: string[] }[] = [];
+    for (const page of settingsPageOrder) {
+      currentSettingsPage = page;
+      let navOk = false;
+      let contentOk = false;
+      try {
+        const result = await contents.executeJavaScript(
+          `(async () => {
+            const page = ${JSON.stringify(page)};
+            const button = document.querySelector('.nav-item[data-page="' + page + '"]');
+            if (!button) return { navOk: false, contentOk: false };
+            button.click();
+            await new Promise((resolve) => setTimeout(resolve, 180));
+            const sections = [...document.querySelectorAll("[data-settings-page]")];
+            const visible = sections.filter((section) => !section.hidden);
+            const active = [...document.querySelectorAll(".nav-item[data-page]")].filter((item) => item.classList.contains("is-active"));
+            const current = sections.find((section) => section.dataset.settingsPage === page);
+            return {
+              navOk: !document.querySelector("#settings").hidden &&
+                visible.length === 1 && visible[0] === current &&
+                active.length === 1 && active[0] === button &&
+                button.getAttribute("aria-current") === "page",
+              contentOk: Boolean(current && current.querySelector(".setting-row, .list-card, .plugin-grid, .quick-toggle-sections")),
+            };
+          })()`,
+          true,
+        );
+        navOk = Boolean(result && result.navOk);
+        contentOk = Boolean(result && result.contentOk);
+      } catch (error) {
+        recordSettingsError(error instanceof Error ? error.message : String(error));
+      }
+      await new Promise((resolve) => setTimeout(resolve, 60));
+      settingsPages.push({
+        page,
+        navOk,
+        contentOk,
+        errors: [...(settingsPageErrors.get(page) ?? [])],
+      });
+    }
     const toolPages = await smokeToolPages();
     const failedPages = toolPages.filter((page) => page.errors.length > 0);
+    const failedSettingsPages = settingsPages.filter(
+      (page) => page.errors.length > 0 || !page.navOk || !page.contentOk,
+    );
     console.log(
       `DOCKWISP_SMOKE:${JSON.stringify({
         applications: applications.length,
@@ -4271,13 +4347,21 @@ void app.whenReady().then(async () => {
         commands: commands.length,
         renderer,
         helper: helperReady,
+        settingsPages,
         toolPages,
       })}`,
     );
     helper.stop();
     quitting = true;
+    if (failedSettingsPages.length > 0) {
+      console.error(
+        `DOCKWISP_SMOKE: settings pages failed: ${failedSettingsPages.map((page) => page.page).join(", ")}`,
+      );
+    }
     if (failedPages.length > 0) {
       console.error(`DOCKWISP_SMOKE: tool pages failed: ${failedPages.map((page) => page.page).join(", ")}`);
+    }
+    if (failedSettingsPages.length > 0 || failedPages.length > 0) {
       app.exit(1);
       return;
     }
@@ -4297,6 +4381,7 @@ void app.whenReady().then(async () => {
     stopLauncherAnimation();
     usage.flush();
     videoEditor.preserveRecordingOnQuit();
+    eyedropper.dispose();
     helper.stop();
     clipboardHistory.flushSync();
     tools.flushSync();

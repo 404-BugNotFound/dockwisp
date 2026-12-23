@@ -6,11 +6,15 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <climits>
+#include <cmath>
+#include <condition_variable>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <cwctype>
+#include <deque>
 #include <iostream>
 #include <iterator>
 #include <map>
@@ -18,11 +22,14 @@
 #include <sstream>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 namespace {
 std::mutex output_mutex;
 std::atomic<bool> running{true};
+// --dry-run (smoke tests): no input hooks and no system cursor changes.
+bool dry_run = false;
 DWORD message_thread_id = 0;
 HHOOK mouse_hook = nullptr;
 HHOOK keyboard_hook = nullptr;
@@ -65,9 +72,122 @@ bool foreground_is_remote_desktop() {
   return false;
 }
 
-void emit(const std::string& json) {
+// stdout belongs to one writer thread. Every other thread only queues lines,
+// so a full pipe (Electron busy, not reading) never blocks a hook, the message
+// thread or the sampler. Ordered lines (responses, picks, ends, input events)
+// are written in order; eyedropper frames keep only the newest one and are
+// written when nothing else waits, so stale frames are dropped.
+//
+// Input hints (click, mouse, rclick, hotkey) are capped and expire after a few
+// seconds so an Electron that was stuck for a while does not replay old input
+// when it recovers. Responses and eyedropper events are never dropped.
+constexpr size_t kOutputInputLimit = 1024;
+constexpr auto kOutputInputMaxAge = std::chrono::seconds(3);
+
+struct OutputEntry {
+  std::string line;
+  std::chrono::steady_clock::time_point queued_at;
+  bool input = false;
+};
+
+std::condition_variable output_wake;
+std::condition_variable output_done;
+std::deque<OutputEntry> output_queue;  // Guarded by output_mutex, as are the fields below.
+size_t output_input_count = 0;         // Input entries currently in output_queue.
+std::string output_frame;
+bool output_closing = false;
+bool output_finished = false;
+bool output_broken = false;
+
+void enqueue_output(std::string json, bool input) {
   std::lock_guard<std::mutex> lock(output_mutex);
-  std::cout << json << std::endl;
+  if (output_broken || output_finished) return;
+  if (input) {
+    if (output_input_count >= kOutputInputLimit) {
+      for (auto entry = output_queue.begin(); entry != output_queue.end(); ++entry) {
+        if (entry->input) {
+          output_queue.erase(entry);
+          --output_input_count;
+          break;
+        }
+      }
+    }
+    ++output_input_count;
+  }
+  output_queue.push_back({std::move(json), std::chrono::steady_clock::now(), input});
+  output_wake.notify_one();
+}
+
+void emit(const std::string& json) { enqueue_output(json, false); }
+
+// click, mouse, rclick and hotkey events.
+void emit_input(const std::string& json) { enqueue_output(json, true); }
+
+void emit_frame(std::string json) {
+  std::lock_guard<std::mutex> lock(output_mutex);
+  if (output_broken || output_finished) return;
+  output_frame = std::move(json);
+  output_wake.notify_one();
+}
+
+void drop_pending_frame() {
+  std::lock_guard<std::mutex> lock(output_mutex);
+  output_frame.clear();
+}
+
+void output_loop() {
+  const HANDLE out = GetStdHandle(STD_OUTPUT_HANDLE);
+  std::unique_lock<std::mutex> lock(output_mutex);
+  while (true) {
+    output_wake.wait(lock, [] { return output_closing || !output_queue.empty() || !output_frame.empty(); });
+    // Drop input events that waited too long behind a stuck Electron.
+    while (!output_queue.empty() && output_queue.front().input &&
+           std::chrono::steady_clock::now() - output_queue.front().queued_at > kOutputInputMaxAge) {
+      output_queue.pop_front();
+      --output_input_count;
+    }
+    std::string line;
+    if (!output_queue.empty()) {
+      line = std::move(output_queue.front().line);
+      if (output_queue.front().input) --output_input_count;
+      output_queue.pop_front();
+    } else if (!output_frame.empty()) {
+      line.swap(output_frame);
+    } else if (output_closing) {
+      break;  // Closing and drained.
+    } else {
+      continue;  // Only stale input events were queued; wait for fresh output.
+    }
+    lock.unlock();
+    line.push_back('\n');
+    bool ok = out != nullptr && out != INVALID_HANDLE_VALUE;
+    for (size_t offset = 0; ok && offset < line.size();) {
+      DWORD written = 0;
+      ok = WriteFile(out, line.data() + offset, static_cast<DWORD>(line.size() - offset), &written, nullptr) &&
+           written > 0;
+      offset += written;
+    }
+    lock.lock();
+    if (!ok) {
+      // The reader is gone; nothing will ever be read again.
+      output_broken = true;
+      output_queue.clear();
+      output_input_count = 0;
+      output_frame.clear();
+      break;
+    }
+  }
+  output_finished = true;
+  output_done.notify_all();
+}
+
+// Lets the writer drain what is queued. False when stdout stayed blocked
+// past the deadline; the caller then exits without waiting for it.
+bool close_output(int timeout_ms) {
+  std::unique_lock<std::mutex> lock(output_mutex);
+  output_closing = true;
+  output_wake.notify_all();
+  return output_done.wait_for(lock, std::chrono::milliseconds(timeout_ms), [] { return output_finished; });
 }
 
 std::string to_utf8(const std::wstring& value) {
@@ -103,6 +223,30 @@ std::string json_escape(const std::string& value) {
   }
   return output.str();
 }
+
+// Input event builders shared by the hooks and the dry-run output queue test.
+void emit_click_event(long x, long y) {
+  std::ostringstream stream;
+  stream << "{\"type\":\"click\",\"x\":" << x << ",\"y\":" << y << "}";
+  emit_input(stream.str());
+}
+
+void emit_mouse_event(const char* action, long x, long y, DWORD time, const std::string& process_path,
+                      const std::string& title) {
+  std::ostringstream stream;
+  stream << "{\"type\":\"mouse\",\"button\":\"middle\",\"action\":\"" << action << "\",\"x\":" << x
+         << ",\"y\":" << y << ",\"time\":" << time << ",\"process\":\"" << json_escape(process_path)
+         << "\",\"title\":\"" << json_escape(title) << "\"}";
+  emit_input(stream.str());
+}
+
+void emit_rclick_long_event(long x, long y) {
+  std::ostringstream stream;
+  stream << "{\"type\":\"rclick\",\"action\":\"long\",\"x\":" << x << ",\"y\":" << y << "}";
+  emit_input(stream.str());
+}
+
+void emit_hotkey_event() { emit_input("{\"type\":\"hotkey\",\"name\":\"launcher\"}"); }
 
 void foreground_context(std::string& process_path, std::string& title) {
   const HWND window = GetForegroundWindow();
@@ -1011,6 +1155,624 @@ bool send_clipboard_image(const std::string& max_value, const std::string& pipe_
   return ok;
 }
 
+// ---------------------------------------------------------------------------
+// Eyedropper: the system cursors become a pipette, a sampler thread streams
+// the pixels around the cursor as `frame` events (at most ~30 Hz, every 250 ms
+// while the cursor rests), and the input hooks take over a few inputs:
+// left click picks (Shift+click keeps going), right click or Esc cancels, the
+// wheel changes the zoom and the arrow keys nudge the cursor by 1 px (Shift:
+// 10 px). Hook callbacks and the session window only set flags, post messages
+// to the message thread or request an end; the sampler thread (or the command
+// thread for `stop`) restores the cursors and emits the events, and stdout is
+// written by its own thread, so a busy Electron never blocks the hooks.
+// ---------------------------------------------------------------------------
+constexpr UINT kEyedropperMoveMessage = WM_APP + 3;
+// Prunes the swallow flags below; lParam is the steady_ms() cutoff.
+constexpr UINT kEyedropperResetMessage = WM_APP + 4;
+// --dry-run only: an end request made on the message thread, the way the
+// hooks and the session window make one (wParam: EyedropperEnd).
+constexpr UINT kEyedropperSimulateMessage = WM_APP + 5;
+constexpr long long kEyedropperFrameMs = 33;
+constexpr long long kEyedropperIdleFrameMs = 250;
+// A press the eyedropper swallowed owes its release for at most this long.
+// The press that ended the session (eyedropper_end_input_at) is exempt: it
+// stays owed until its release or the next session start.
+constexpr long long kEyedropperSwallowMs = 10'000;
+constexpr int kEyedropperZooms[] = {5, 10, 15};
+// System cursor ids (OCR_* in winuser.h, only declared with OEMRESOURCE).
+constexpr DWORD kReplacedCursors[] = {32512, 32513, 32514, 32515, 32516, 32642, 32643,
+                                      32644, 32645, 32646, 32648, 32649, 32650, 32651};
+
+enum class EyedropperEnd { stop, cancel, picked, timeout, unreadable, session, exit };
+
+const char* eyedropper_end_name(EyedropperEnd reason) {
+  switch (reason) {
+    case EyedropperEnd::stop: return "stop";
+    case EyedropperEnd::cancel: return "cancel";
+    case EyedropperEnd::picked: return "picked";
+    case EyedropperEnd::timeout: return "timeout";
+    case EyedropperEnd::unreadable: return "unreadable";
+    case EyedropperEnd::session: return "session";
+    case EyedropperEnd::exit: return "exit";
+  }
+  return "stop";
+}
+
+struct EyedropperPick {
+  POINT point{};
+  bool continuous = false;
+};
+
+std::atomic<bool> eyedropper_active{false};
+// False once a final pick is queued or an end is requested, so later input
+// goes to the system again.
+std::atomic<bool> eyedropper_accepting{false};
+std::atomic<int> eyedropper_zoom{10};
+std::atomic<long long> eyedropper_last_input{0};
+std::atomic<long long> eyedropper_timeout_ms{60'000};
+std::atomic<bool> eyedropper_cursor_replaced{false};
+// Bumped by every start; ties end requests to the session they were made for.
+std::atomic<unsigned> eyedropper_generation{0};
+// Electron's id for the session, from `eyedropper start`, echoed in every event.
+std::atomic<unsigned long long> eyedropper_session{0};
+// An end asked for by a hook or the session window, carried out by the
+// sampler thread: (generation << 8) | (reason + 1). 0: none.
+std::atomic<unsigned long long> eyedropper_end_request{0};
+// steady_ms() of the press that ended the session (final click, right click,
+// Esc). Its release stays swallowed after the end. 0: the end had no press.
+std::atomic<long long> eyedropper_end_input_at{0};
+// steady_ms() of the final click. For one double-click interval after it,
+// further left presses (and their releases) are swallowed, so a habitual
+// double click does not land in the window below. 0: none.
+std::atomic<long long> eyedropper_final_click_at{0};
+// --dry-run tests only: the sampler reads no pixels (see `start ... hold`).
+std::atomic<bool> eyedropper_hold{false};
+// Serializes start and finish. Only the command and sampler threads take it,
+// never a hook callback or the message thread.
+std::mutex eyedropper_lifecycle_mutex;
+std::mutex eyedropper_mutex;
+std::condition_variable eyedropper_wake;
+std::vector<EyedropperPick> eyedropper_picks;  // Guarded by eyedropper_mutex.
+
+long long steady_ms() {
+  return std::chrono::duration_cast<std::chrono::milliseconds>(
+             std::chrono::steady_clock::now().time_since_epoch())
+      .count();
+}
+
+int normalize_zoom(int zoom) {
+  for (const int candidate : kEyedropperZooms) {
+    if (candidate == zoom) return zoom;
+  }
+  return 10;
+}
+
+// Odd sample edge per zoom so one pixel sits exactly in the middle.
+int eyedropper_sample_size(int zoom) {
+  if (zoom <= 5) return 31;
+  if (zoom >= 15) return 11;
+  return 15;
+}
+
+// Marker file written while the system cursors are replaced. A helper that
+// starts and finds it knows the previous one died mid-eyedropper.
+std::wstring cursor_marker_path() {
+  wchar_t buffer[MAX_PATH + 1]{};
+  const DWORD length = GetTempPathW(MAX_PATH + 1, buffer);
+  if (length == 0 || length > MAX_PATH) return {};
+  return std::wstring(buffer, length) + L"dockwisp-eyedropper-cursor.flag";
+}
+
+void restore_system_cursors() {
+  SystemParametersInfoW(SPI_SETCURSORS, 0, nullptr, 0);
+  const std::wstring marker = cursor_marker_path();
+  if (!marker.empty()) DeleteFileW(marker.c_str());
+}
+
+void restore_cursors_if_marked() {
+  const std::wstring marker = cursor_marker_path();
+  if (!marker.empty() && GetFileAttributesW(marker.c_str()) != INVALID_FILE_ATTRIBUTES) {
+    restore_system_cursors();
+  }
+}
+
+float segment_distance(float px, float py, float ax, float ay, float bx, float by) {
+  const float dx = bx - ax;
+  const float dy = by - ay;
+  const float length = dx * dx + dy * dy;
+  float t = length > 0 ? ((px - ax) * dx + (py - ay) * dy) / length : 0;
+  t = std::clamp(t, 0.0f, 1.0f);
+  const float qx = ax + t * dx - px;
+  const float qy = ay + t * dy - py;
+  return std::sqrt(qx * qx + qy * qy);
+}
+
+// A pipette drawn at the system cursor size: white barrel, dark collar and
+// bulb, a light halo so it stays visible on dark backgrounds. The hotspot is
+// the tip at the lower left.
+HCURSOR create_eyedropper_cursor() {
+  int size = GetSystemMetricsForDpi(SM_CXCURSOR, GetDpiForSystem());
+  if (size < 16 || size > 256) size = 32;
+  BITMAPINFO info{};
+  info.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+  info.bmiHeader.biWidth = size;
+  info.bmiHeader.biHeight = -size;
+  info.bmiHeader.biPlanes = 1;
+  info.bmiHeader.biBitCount = 32;
+  info.bmiHeader.biCompression = BI_RGB;
+  void* bits = nullptr;
+  HBITMAP color = CreateDIBSection(nullptr, &info, DIB_RGB_COLORS, &bits, nullptr, 0);
+  if (!color || !bits) return nullptr;
+  std::vector<uint8_t> mask_bits(static_cast<size_t>((size + 15) / 16 * 2) * size, 0);
+  HBITMAP mask = CreateBitmap(size, size, 1, 1, mask_bits.data());
+  if (!mask) {
+    DeleteObject(color);
+    return nullptr;
+  }
+  struct Capsule {
+    float ax, ay, bx, by, radius;
+  };
+  const Capsule barrel{0.15f, 0.85f, 0.60f, 0.40f, 0.075f};
+  const Capsule collar{0.50f, 0.31f, 0.69f, 0.50f, 0.05f};
+  const Capsule bulb{0.65f, 0.35f, 0.80f, 0.20f, 0.11f};
+  constexpr float kOutline = 0.035f;
+  constexpr float kHalo = 0.03f;
+  auto* pixels = static_cast<uint32_t*>(bits);
+  const float scale = static_cast<float>(size);
+  auto coverage = [&](const Capsule& shape, float extra, float x, float y) {
+    const float distance = segment_distance(x, y, shape.ax, shape.ay, shape.bx, shape.by);
+    return std::clamp((shape.radius + extra - distance) * scale + 0.5f, 0.0f, 1.0f);
+  };
+  for (int py = 0; py < size; ++py) {
+    for (int px = 0; px < size; ++px) {
+      const float x = (px + 0.5f) / scale;
+      const float y = (py + 0.5f) / scale;
+      float r = 0, g = 0, b = 0, a = 0;
+      auto over = [&](float cr, float cg, float cb, float alpha) {
+        const float out = alpha + a * (1 - alpha);
+        if (out <= 0) return;
+        r = (cr * alpha + r * a * (1 - alpha)) / out;
+        g = (cg * alpha + g * a * (1 - alpha)) / out;
+        b = (cb * alpha + b * a * (1 - alpha)) / out;
+        a = out;
+      };
+      const float halo = (std::max)({coverage(barrel, kOutline + kHalo, x, y),
+                                     coverage(collar, kHalo, x, y), coverage(bulb, kHalo, x, y)});
+      over(255, 255, 255, halo * 0.85f);
+      const float dark = (std::max)({coverage(barrel, kOutline, x, y), coverage(collar, 0, x, y),
+                                     coverage(bulb, 0, x, y)});
+      over(29, 31, 39, dark);
+      over(255, 255, 255, coverage(barrel, 0, x, y));
+      pixels[static_cast<size_t>(py) * size + px] =
+          (static_cast<uint32_t>(a * 255 + 0.5f) << 24) | (static_cast<uint32_t>(r + 0.5f) << 16) |
+          (static_cast<uint32_t>(g + 0.5f) << 8) | static_cast<uint32_t>(b + 0.5f);
+    }
+  }
+  ICONINFO icon{};
+  icon.fIcon = FALSE;
+  icon.xHotspot = static_cast<DWORD>(size * 0.08f);
+  icon.yHotspot = static_cast<DWORD>(size * 0.92f);
+  icon.hbmMask = mask;
+  icon.hbmColor = color;
+  HCURSOR cursor = CreateIconIndirect(&icon);
+  DeleteObject(mask);
+  DeleteObject(color);
+  return cursor;
+}
+
+bool replace_system_cursors() {
+  HCURSOR base = create_eyedropper_cursor();
+  if (!base) return false;
+  const std::wstring marker = cursor_marker_path();
+  if (!marker.empty()) {
+    HANDLE file = CreateFileW(marker.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
+                              FILE_ATTRIBUTE_TEMPORARY, nullptr);
+    if (file != INVALID_HANDLE_VALUE) CloseHandle(file);
+  }
+  bool any = false;
+  for (const DWORD id : kReplacedCursors) {
+    // SetSystemCursor takes ownership of (and destroys) the handle it gets.
+    HCURSOR copy = CopyIcon(base);
+    if (!copy) continue;
+    if (SetSystemCursor(copy, id)) any = true;
+    else DestroyCursor(copy);
+  }
+  DestroyCursor(base);
+  if (!any) restore_system_cursors();
+  return any;
+}
+
+// Screen pixels (physical coordinates) as 0x00RRGGBB, top-down rows.
+bool grab_screen_pixels(long x, long y, int width, int height, std::vector<uint32_t>& out) {
+  HDC screen_dc = GetDC(nullptr);
+  if (!screen_dc) return false;
+  HDC memory_dc = CreateCompatibleDC(screen_dc);
+  HBITMAP bitmap = memory_dc ? CreateCompatibleBitmap(screen_dc, width, height) : nullptr;
+  bool ok = false;
+  if (memory_dc && bitmap) {
+    HGDIOBJ previous = SelectObject(memory_dc, bitmap);
+    BOOL copied = BitBlt(memory_dc, 0, 0, width, height, screen_dc, x, y, SRCCOPY | CAPTUREBLT);
+    if (!copied && is_remote_session()) {
+      copied = BitBlt(memory_dc, 0, 0, width, height, screen_dc, x, y, SRCCOPY);
+    }
+    if (copied) {
+      BITMAPINFO info{};
+      info.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+      info.bmiHeader.biWidth = width;
+      info.bmiHeader.biHeight = -height;
+      info.bmiHeader.biPlanes = 1;
+      info.bmiHeader.biBitCount = 32;
+      info.bmiHeader.biCompression = BI_RGB;
+      out.resize(static_cast<size_t>(width) * height);
+      ok = GetDIBits(memory_dc, bitmap, 0, static_cast<UINT>(height), out.data(), &info,
+                     DIB_RGB_COLORS) != 0;
+      if (ok) {
+        for (auto& value : out) value &= 0x00FFFFFFu;
+      }
+    }
+    SelectObject(memory_dc, previous);
+  }
+  if (bitmap) DeleteObject(bitmap);
+  if (memory_dc) DeleteDC(memory_dc);
+  ReleaseDC(nullptr, screen_dc);
+  return ok;
+}
+
+void append_rgb_fields(std::ostringstream& stream, uint32_t value) {
+  stream << ",\"r\":" << ((value >> 16) & 0xFF) << ",\"g\":" << ((value >> 8) & 0xFF)
+         << ",\"b\":" << (value & 0xFF);
+}
+
+std::string eyedropper_event_head(const char* event) {
+  return std::string("{\"type\":\"eyedropper\",\"event\":\"") + event +
+         "\",\"session\":" + std::to_string(eyedropper_session.load());
+}
+
+std::string eyedropper_pick_json(const EyedropperPick& pick, uint32_t rgb) {
+  std::ostringstream stream;
+  stream << eyedropper_event_head("pick") << ",\"x\":" << pick.point.x << ",\"y\":" << pick.point.y;
+  append_rgb_fields(stream, rgb);
+  stream << ",\"continuous\":" << (pick.continuous ? "true" : "false") << "}";
+  return stream.str();
+}
+
+// Ends the current session: restores the cursors and reports `end`. Runs on
+// the command or sampler thread, or on the main thread once the hooks are
+// gone; never on the hook thread while hooks are installed. The caller holds
+// eyedropper_lifecycle_mutex.
+void eyedropper_finish_locked(EyedropperEnd reason) {
+  if (!eyedropper_active.exchange(false)) return;
+  eyedropper_accepting = false;
+  eyedropper_end_request = 0;
+  {
+    std::lock_guard<std::mutex> lock(eyedropper_mutex);
+    eyedropper_picks.clear();
+  }
+  if (eyedropper_cursor_replaced.exchange(false)) restore_system_cursors();
+  drop_pending_frame();
+  emit(eyedropper_event_head("end") + ",\"reason\":\"" + eyedropper_end_name(reason) + "\"}");
+  // Releases owed for presses older than the one that ended the session are
+  // stale now; the ending press keeps its own.
+  const long long input_at = eyedropper_end_input_at.exchange(0);
+  PostThreadMessageW(message_thread_id, kEyedropperResetMessage, 0,
+                     static_cast<LPARAM>(input_at ? input_at : steady_ms()));
+  eyedropper_wake.notify_all();
+}
+
+void eyedropper_finish(EyedropperEnd reason) {
+  std::lock_guard<std::mutex> lifecycle(eyedropper_lifecycle_mutex);
+  eyedropper_finish_locked(reason);
+}
+
+// Ends the session only if it is still the one `generation` belongs to.
+void eyedropper_finish_if(unsigned generation, EyedropperEnd reason) {
+  std::lock_guard<std::mutex> lifecycle(eyedropper_lifecycle_mutex);
+  if (eyedropper_generation == generation) eyedropper_finish_locked(reason);
+}
+
+// For the hook callbacks and the session window (message thread): only sets
+// flags and wakes the sampler thread, which finishes the session.
+void request_eyedropper_end(EyedropperEnd reason, long long input_at) {
+  if (!eyedropper_active) return;
+  eyedropper_accepting = false;
+  if (input_at) eyedropper_end_input_at = input_at;
+  eyedropper_end_request = (static_cast<unsigned long long>(eyedropper_generation.load()) << 8) |
+                           (static_cast<unsigned long long>(reason) + 1);
+  eyedropper_wake.notify_all();
+}
+
+std::string eyedropper_start(int zoom, long long timeout_ms, unsigned long long session) {
+  std::lock_guard<std::mutex> lifecycle(eyedropper_lifecycle_mutex);
+  // A session Electron no longer tracks (its start timed out) ends first, so
+  // every later event carries the new session id.
+  const bool already = eyedropper_active;
+  if (already) eyedropper_finish_locked(EyedropperEnd::stop);
+  eyedropper_generation.fetch_add(1);
+  eyedropper_session = session;
+  eyedropper_zoom = normalize_zoom(zoom);
+  eyedropper_timeout_ms = std::clamp<long long>(timeout_ms, 1'000, 600'000);
+  const long long now = steady_ms();
+  eyedropper_last_input = now;
+  eyedropper_end_request = 0;
+  eyedropper_end_input_at = 0;
+  eyedropper_final_click_at = 0;
+  {
+    std::lock_guard<std::mutex> lock(eyedropper_mutex);
+    eyedropper_picks.clear();
+  }
+  PostThreadMessageW(message_thread_id, kEyedropperResetMessage, 0, static_cast<LPARAM>(now));
+  const bool cursor = !dry_run && replace_system_cursors();
+  eyedropper_cursor_replaced = cursor;
+  eyedropper_active = true;
+  eyedropper_accepting = true;
+  eyedropper_wake.notify_all();
+  std::ostringstream fields;
+  fields << "\"cursor\":" << (cursor ? "true" : "false") << ",\"dryRun\":"
+         << (dry_run ? "true" : "false") << ",\"zoom\":" << eyedropper_zoom.load()
+         << ",\"session\":" << session;
+  if (already) fields << ",\"already\":true";
+  return fields.str();
+}
+
+void eyedropper_loop() {
+  POINT last{LONG_MIN, LONG_MIN};
+  int last_zoom = 0;
+  long long last_frame = 0;
+  int failures = 0;
+  std::vector<uint32_t> pixels;
+  while (running) {
+    std::vector<EyedropperPick> picks;
+    unsigned generation = 0;
+    unsigned long long request = 0;
+    {
+      std::unique_lock<std::mutex> lock(eyedropper_mutex);
+      if (!eyedropper_active) {
+        last = {LONG_MIN, LONG_MIN};
+        failures = 0;
+        eyedropper_wake.wait_for(lock, std::chrono::milliseconds(500),
+                                 [] { return !running || eyedropper_active.load(); });
+        continue;
+      }
+      eyedropper_wake.wait_for(lock, std::chrono::milliseconds(kEyedropperFrameMs), [] {
+        return !running || !eyedropper_active.load() || !eyedropper_picks.empty() ||
+               eyedropper_end_request.load() != 0;
+      });
+      picks.swap(eyedropper_picks);
+      generation = eyedropper_generation;
+      request = eyedropper_end_request;
+    }
+    if (!running || !eyedropper_active) continue;
+
+    for (const auto& pick : picks) {
+      if (!grab_screen_pixels(pick.point.x, pick.point.y, 1, 1, pixels)) {
+        eyedropper_finish_if(generation, EyedropperEnd::unreadable);
+        break;
+      }
+      {
+        std::lock_guard<std::mutex> lifecycle(eyedropper_lifecycle_mutex);
+        if (eyedropper_generation != generation || !eyedropper_active) break;
+        emit(eyedropper_pick_json(pick, pixels[0]));
+        if (!pick.continuous) {
+          eyedropper_finish_locked(EyedropperEnd::picked);
+          break;
+        }
+      }
+    }
+    // An end asked for by a hook or the session window, for this session.
+    // One left over from an earlier session is dropped.
+    if (request) {
+      if ((request >> 8) == generation) {
+        eyedropper_finish_if(generation, static_cast<EyedropperEnd>((request & 0xFF) - 1));
+      } else {
+        eyedropper_end_request.compare_exchange_strong(request, 0);
+      }
+    }
+    if (!eyedropper_active) continue;
+
+    const long long now = steady_ms();
+    POINT point{};
+    if (!GetCursorPos(&point)) {
+      // Fails while the session has no input desktop (RDP minimized, locked).
+      if (!eyedropper_hold && ++failures >= 3) eyedropper_finish_if(generation, EyedropperEnd::unreadable);
+      continue;
+    }
+    // Cursor movement counts as activity even where the hooks see no input
+    // (over elevated windows).
+    if (point.x != last.x || point.y != last.y) eyedropper_last_input = now;
+    if (now - eyedropper_last_input > eyedropper_timeout_ms) {
+      eyedropper_finish_if(generation, EyedropperEnd::timeout);
+      continue;
+    }
+    if (eyedropper_hold) continue;
+    const int zoom = eyedropper_zoom;
+    const bool changed = point.x != last.x || point.y != last.y || zoom != last_zoom;
+    const long long since = now - last_frame;
+    if (changed ? since < kEyedropperFrameMs - 3 : since < kEyedropperIdleFrameMs) continue;
+    const int size = eyedropper_sample_size(zoom);
+    if (!grab_screen_pixels(point.x - size / 2, point.y - size / 2, size, size, pixels)) {
+      // Over Remote Desktop the screen is unreadable while the client window
+      // is minimized or covered; a few failures in a row end the session.
+      if (++failures >= 3) eyedropper_finish_if(generation, EyedropperEnd::unreadable);
+      continue;
+    }
+    failures = 0;
+    std::ostringstream stream;
+    stream << eyedropper_event_head("frame") << ",\"x\":" << point.x << ",\"y\":" << point.y
+           << ",\"zoom\":" << zoom << ",\"size\":" << size;
+    append_rgb_fields(stream, pixels[static_cast<size_t>(size / 2) * size + size / 2]);
+    static const char* kHex = "0123456789ABCDEF";
+    std::string hex;
+    hex.reserve(pixels.size() * 6);
+    for (const uint32_t value : pixels) {
+      for (int shift = 20; shift >= 0; shift -= 4) hex.push_back(kHex[(value >> shift) & 0xF]);
+    }
+    stream << ",\"pixels\":\"" << hex << "\"}";
+    {
+      std::lock_guard<std::mutex> lifecycle(eyedropper_lifecycle_mutex);
+      // Only the newest frame waits for stdout; an older unsent one is dropped.
+      if (eyedropper_generation == generation && eyedropper_active) emit_frame(stream.str());
+    }
+    last = point;
+    last_zoom = zoom;
+    last_frame = now;
+  }
+}
+
+// Message-thread state: releases that belong to a press the eyedropper took,
+// keyed by the steady_ms() of that press (0: none). A release that never
+// comes (lost over an elevated window, or a hook the system dropped) stops
+// being owed after kEyedropperSwallowMs. The press that ended the session
+// (eyedropper_end_input_at) sets until_release, so holding it for any length
+// of time still swallows its release; the next session start prunes it.
+struct SwallowedPress {
+  long long pressed_at = 0;
+  bool until_release = false;
+};
+SwallowedPress eyedropper_swallow_left_up;
+SwallowedPress eyedropper_swallow_right_up;
+SwallowedPress eyedropper_swallowed_keys[256];
+
+bool swallow_owed(const SwallowedPress& press, long long now) {
+  if (!press.pressed_at) return false;
+  return press.until_release || now - press.pressed_at <= kEyedropperSwallowMs;
+}
+
+bool take_swallowed(SwallowedPress& press, long long now) {
+  if (!press.pressed_at) return false;
+  const bool owed = swallow_owed(press, now);
+  press = {};
+  return owed;
+}
+
+// Message thread: forget owed releases for presses before `cutoff`. Session
+// start and end post this so no flag outlives its session.
+void eyedropper_reset_swallowed(long long cutoff) {
+  auto prune = [cutoff](SwallowedPress& press) {
+    if (press.pressed_at && press.pressed_at < cutoff) press = {};
+  };
+  prune(eyedropper_swallow_left_up);
+  prune(eyedropper_swallow_right_up);
+  for (auto& key : eyedropper_swallowed_keys) prune(key);
+}
+
+// True when the event must be swallowed. `owned` tells the caller to skip the
+// other mouse features (long right-press, middle-button and click events).
+bool eyedropper_mouse(WPARAM event, const MSLLHOOKSTRUCT* info, bool& owned) {
+  owned = false;
+  const long long now = steady_ms();
+  if (event == WM_LBUTTONUP && take_swallowed(eyedropper_swallow_left_up, now)) {
+    owned = true;
+    return true;
+  }
+  if (event == WM_RBUTTONUP && take_swallowed(eyedropper_swallow_right_up, now)) {
+    owned = true;
+    return true;
+  }
+  if (event == WM_LBUTTONDOWN && !eyedropper_accepting) {
+    // Right after the final click: a second click of a double click still
+    // belongs to the eyedropper.
+    const long long final_at = eyedropper_final_click_at;
+    if (final_at && now - final_at <= static_cast<long long>(GetDoubleClickTime())) {
+      eyedropper_swallow_left_up = {now, false};
+      owned = true;
+      return true;
+    }
+  }
+  if (!eyedropper_accepting) return false;
+  // A release whose press the eyedropper did not take (a button already held
+  // when the session started) goes on to the normal handling, including a
+  // pending long right-press.
+  if (event == WM_LBUTTONUP || event == WM_RBUTTONUP) return false;
+  owned = true;
+  eyedropper_last_input = now;
+  switch (event) {
+    case WM_LBUTTONDOWN: {
+      eyedropper_swallow_left_up = {now, false};
+      const bool continuous = (GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0;
+      if (!continuous) {
+        eyedropper_swallow_left_up.until_release = true;
+        eyedropper_accepting = false;
+        eyedropper_final_click_at = now;
+        // Keeps this press's release owed past the end of the session.
+        eyedropper_end_input_at = now;
+      }
+      {
+        std::lock_guard<std::mutex> lock(eyedropper_mutex);
+        eyedropper_picks.push_back({info->pt, continuous});
+      }
+      eyedropper_wake.notify_all();
+      return true;
+    }
+    case WM_RBUTTONDOWN:
+      // Right click ends the session; its release is always swallowed, however
+      // long the user holds it.
+      eyedropper_swallow_right_up = {now, true};
+      request_eyedropper_end(EyedropperEnd::cancel, now);
+      return true;
+    case WM_MOUSEWHEEL: {
+      const short delta = static_cast<short>(HIWORD(info->mouseData));
+      const int current = eyedropper_zoom;
+      int index = 1;
+      for (int i = 0; i < 3; ++i) {
+        if (kEyedropperZooms[i] == current) index = i;
+      }
+      index = std::clamp(index + (delta > 0 ? 1 : delta < 0 ? -1 : 0), 0, 2);
+      eyedropper_zoom = kEyedropperZooms[index];
+      return true;
+    }
+    default:
+      return false;
+  }
+}
+
+// Only Esc and the arrow keys are taken; modifiers and other keys pass.
+bool eyedropper_key(WPARAM event, const KBDLLHOOKSTRUCT* info) {
+  const DWORD key = info->vkCode & 0xFF;
+  const bool down = event == WM_KEYDOWN || event == WM_SYSKEYDOWN;
+  const bool up = event == WM_KEYUP || event == WM_SYSKEYUP;
+  const long long now = steady_ms();
+  if (up) return take_swallowed(eyedropper_swallowed_keys[key], now);
+  if (!down) return false;
+  // Auto-repeat of a key whose press was swallowed stays swallowed until its
+  // release once the session no longer takes keys (Esc held down, an arrow
+  // held past the end). While the session runs, repeats nudge as usual.
+  if (!eyedropper_accepting) {
+    SwallowedPress& press = eyedropper_swallowed_keys[key];
+    if (swallow_owed(press, now)) {
+      press.pressed_at = now;
+      return true;
+    }
+    return false;
+  }
+  eyedropper_last_input = now;
+  if (key == VK_ESCAPE) {
+    eyedropper_swallowed_keys[key] = {now, true};
+    request_eyedropper_end(EyedropperEnd::cancel, now);
+    return true;
+  }
+  int dx = 0;
+  int dy = 0;
+  if (key == VK_LEFT) dx = -1;
+  else if (key == VK_RIGHT) dx = 1;
+  else if (key == VK_UP) dy = -1;
+  else if (key == VK_DOWN) dy = 1;
+  if (!dx && !dy) return false;
+  const int step = (GetAsyncKeyState(VK_SHIFT) & 0x8000) ? 10 : 1;
+  eyedropper_swallowed_keys[key] = {now, false};
+  PostThreadMessageW(message_thread_id, kEyedropperMoveMessage,
+                     static_cast<WPARAM>(static_cast<INT_PTR>(dx * step)),
+                     static_cast<LPARAM>(dy * step));
+  return true;
+}
+
+void eyedropper_nudge(WPARAM wparam, LPARAM lparam) {
+  if (!eyedropper_active) return;
+  POINT point{};
+  if (!GetCursorPos(&point)) return;
+  SetCursorPos(point.x + static_cast<int>(static_cast<INT_PTR>(wparam)),
+               point.y + static_cast<int>(lparam));
+}
+
 
 // ---------------------------------------------------------------------------
 // Long right-press opens the super panel. While enabled, a real right button
@@ -1074,10 +1836,7 @@ void CALLBACK right_timer_proc(HWND, UINT, UINT_PTR, DWORD) {
     return;
   }
   right_state = RightPress::fired;
-  std::ostringstream stream;
-  stream << "{\"type\":\"rclick\",\"action\":\"long\",\"x\":" << right_origin.x
-         << ",\"y\":" << right_origin.y << "}";
-  emit(stream.str());
+  emit_rclick_long_event(right_origin.x, right_origin.y);
 }
 
 // True when the event must be swallowed.
@@ -1140,6 +1899,14 @@ LRESULT CALLBACK mouse_proc(int code, WPARAM event, LPARAM data) {
     // Our own replay; the original press was already reported as a click.
     return CallNextHookEx(mouse_hook, code, event, data);
   }
+  if (code == HC_ACTION) {
+    bool owned = false;
+    const bool taken = eyedropper_mouse(event, reinterpret_cast<MSLLHOOKSTRUCT*>(data), owned);
+    if (owned) {
+      if (taken) return 1;
+      return CallNextHookEx(mouse_hook, code, event, data);
+    }
+  }
   bool swallow = false;
   if (code == HC_ACTION) swallow = handle_right_press(event, reinterpret_cast<MSLLHOOKSTRUCT*>(data));
   if (code == HC_ACTION && (event == WM_MBUTTONDOWN || event == WM_MBUTTONUP)) {
@@ -1147,26 +1914,22 @@ LRESULT CALLBACK mouse_proc(int code, WPARAM event, LPARAM data) {
     std::string process_path;
     std::string title;
     foreground_context(process_path, title);
-    std::ostringstream stream;
-    stream << "{\"type\":\"mouse\",\"button\":\"middle\",\"action\":\""
-           << (event == WM_MBUTTONDOWN ? "down" : "up") << "\",\"x\":"
-           << info->pt.x << ",\"y\":" << info->pt.y << ",\"time\":"
-           << info->time << ",\"process\":\"" << json_escape(process_path)
-           << "\",\"title\":\"" << json_escape(title) << "\"}";
-    emit(stream.str());
+    emit_mouse_event(event == WM_MBUTTONDOWN ? "down" : "up", info->pt.x, info->pt.y, info->time,
+                     process_path, title);
   } else if (code == HC_ACTION && (event == WM_LBUTTONDOWN || event == WM_RBUTTONDOWN)) {
     // Lets the translation popup close when the user clicks anywhere outside it,
     // even though the popup is shown without taking focus.
     const auto* info = reinterpret_cast<MSLLHOOKSTRUCT*>(data);
-    std::ostringstream stream;
-    stream << "{\"type\":\"click\",\"x\":" << info->pt.x << ",\"y\":" << info->pt.y << "}";
-    emit(stream.str());
+    emit_click_event(info->pt.x, info->pt.y);
   }
   if (swallow) return 1;
   return CallNextHookEx(mouse_hook, code, event, data);
 }
 
 LRESULT CALLBACK keyboard_proc(int code, WPARAM event, LPARAM data) {
+  if (code == HC_ACTION && eyedropper_key(event, reinterpret_cast<KBDLLHOOKSTRUCT*>(data))) {
+    return 1;
+  }
   if (code == HC_ACTION &&
       (event == WM_KEYDOWN || event == WM_SYSKEYDOWN) &&
       right_state == RightPress::pending) {
@@ -1197,7 +1960,7 @@ LRESULT CALLBACK keyboard_proc(int code, WPARAM event, LPARAM data) {
     }
     if (is_space && is_up && launcher_space_suppressed.exchange(false)) return 1;
     if (is_alt && is_up && launcher_hotkey_down.exchange(false)) {
-      emit("{\"type\":\"hotkey\",\"name\":\"launcher\"}");
+      emit_hotkey_event();
     }
   }
   return CallNextHookEx(keyboard_hook, code, event, data);
@@ -1724,6 +2487,90 @@ void command_loop() {
       respond(id, true, fields.str());
     } else if (command == "remote") {
       respond(id, true, std::string("\"remote\":") + (is_remote_session() ? "true" : "false"));
+    } else if (command == "eyedropper") {
+      // eyedropper <id> start [zoom] [timeoutMs] [session] | stop [session]
+      // `stop` without a session ends whatever runs; with one, only that one.
+      if (value == "start") {
+        int zoom = 10;
+        long long timeout_ms = 60'000;
+        unsigned long long session = 0;
+        std::string mode;
+        input >> zoom >> timeout_ms;
+        if (input.fail()) {
+          zoom = 10;
+          timeout_ms = 60'000;
+        } else if (!(input >> session)) {
+          session = 0;
+        } else {
+          input >> mode;
+        }
+        // `hold` (dry run only): no screen reads, so tests on an unreadable
+        // screen still exercise the end paths instead of ending "unreadable".
+        eyedropper_hold = dry_run && mode == "hold";
+        respond(id, true, eyedropper_start(zoom, timeout_ms, session));
+      } else if (value == "stop") {
+        unsigned long long session = 0;
+        const bool targeted = static_cast<bool>(input >> session);
+        {
+          std::lock_guard<std::mutex> lifecycle(eyedropper_lifecycle_mutex);
+          if (!targeted || eyedropper_session == session) eyedropper_finish_locked(EyedropperEnd::stop);
+        }
+        respond(id, true);
+      } else if (value == "simulate" && dry_run) {
+        // eyedropper <id> simulate cancel|session — dry-run tests only.
+        std::string what;
+        input >> what;
+        const bool known = what == "cancel" || what == "session";
+        if (known) {
+          PostThreadMessageW(message_thread_id, kEyedropperSimulateMessage,
+                             static_cast<WPARAM>(what == "cancel" ? EyedropperEnd::cancel : EyedropperEnd::session), 0);
+        }
+        respond(id, known);
+      } else {
+        respond(id, false, "\"error\":\"invalid-mode\"");
+      }
+    } else if (command == "outputtest" && dry_run) {
+      // outputtest <id> <click|mouse|rclick|hotkey|pick> <count> [start] —
+      // dry-run tests only: enqueue events through the same builders and emit
+      // paths as the hooks and the eyedropper sampler.
+      const std::string kind = value;
+      int count = 0;
+      long start = 0;
+      input >> count >> start;
+      if (count < 1) count = 1;
+      bool known = true;
+      if (kind == "click") {
+        for (int index = 0; index < count; ++index) emit_click_event(start + index, 0);
+      } else if (kind == "mouse") {
+        for (int index = 0; index < count; ++index) {
+          emit_mouse_event("down", start + index, 0, 0, "", "");
+        }
+      } else if (kind == "rclick") {
+        for (int index = 0; index < count; ++index) emit_rclick_long_event(start + index, 0);
+      } else if (kind == "hotkey") {
+        for (int index = 0; index < count; ++index) emit_hotkey_event();
+      } else if (kind == "pick") {
+        for (int index = 0; index < count; ++index) {
+          EyedropperPick pick{{start + index, 0}, false};
+          emit(eyedropper_pick_json(pick, 0x123456));
+        }
+      } else {
+        known = false;
+      }
+      respond(id, known, known ? "" : "\"error\":\"invalid-kind\"");
+    } else if (command == "swallowtest" && dry_run) {
+      // swallowtest <id> <pressedAt> <now> <untilRelease> — dry-run tests only.
+      long long pressed_at = 0;
+      long long now = 0;
+      int until_release = 0;
+      try {
+        pressed_at = std::stoll(value);
+      } catch (...) {
+        pressed_at = 0;
+      }
+      input >> now >> until_release;
+      const bool owed = swallow_owed({pressed_at, until_release != 0}, now);
+      respond(id, true, std::string("\"owed\":") + (owed ? "true" : "false"));
     } else if (command == "ping") {
       respond(id, true);
     } else if (command == "quit") {
@@ -1744,6 +2591,13 @@ void command_loop() {
 // tell the main process to re-check whether the session is remote.
 LRESULT CALLBACK session_window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lparam) {
   if (message == WM_WTSSESSION_CHANGE) {
+    // Lock, disconnect or a session switch ends the eyedropper. This runs on
+    // the hook thread, so it only asks the sampler thread to end it.
+    if (wparam == WTS_CONSOLE_DISCONNECT || wparam == WTS_REMOTE_DISCONNECT ||
+        wparam == WTS_SESSION_LOCK || wparam == WTS_SESSION_LOGOFF ||
+        wparam == WTS_CONSOLE_CONNECT || wparam == WTS_REMOTE_CONNECT) {
+      request_eyedropper_end(EyedropperEnd::session, 0);
+    }
     if (wparam == WTS_CONSOLE_CONNECT || wparam == WTS_REMOTE_CONNECT || wparam == WTS_SESSION_UNLOCK) {
       emit("{\"type\":\"session-change\"}");
     }
@@ -1768,30 +2622,76 @@ HWND create_session_window() {
 }
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
   SetConsoleOutputCP(CP_UTF8);
   SetConsoleCP(CP_UTF8);
   SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+  for (int index = 1; index < argc; ++index) {
+    if (std::strcmp(argv[index], "--dry-run") == 0) dry_run = true;
+    // One-shot cleanup after a helper died with the pipette cursor installed.
+    if (std::strcmp(argv[index], "--restore-cursors") == 0) {
+      restore_cursors_if_marked();
+      return 0;
+    }
+  }
+  // A previous helper may have died while the pipette cursor was installed.
+  if (!dry_run) restore_cursors_if_marked();
   message_thread_id = GetCurrentThreadId();
-  mouse_hook = SetWindowsHookExW(WH_MOUSE_LL, mouse_proc, GetModuleHandleW(nullptr), 0);
-  keyboard_hook = SetWindowsHookExW(WH_KEYBOARD_LL, keyboard_proc, GetModuleHandleW(nullptr), 0);
-  if (!mouse_hook || !keyboard_hook) {
-    emit("{\"type\":\"fatal\",\"error\":\"input-hook-install-failed\"}");
-    if (mouse_hook) UnhookWindowsHookEx(mouse_hook);
-    if (keyboard_hook) UnhookWindowsHookEx(keyboard_hook);
-    return 2;
+  // Make sure this thread has a message queue before anyone posts to it.
+  MSG message{};
+  PeekMessageW(&message, nullptr, WM_USER, WM_USER, PM_NOREMOVE);
+  std::thread writer(output_loop);
+  // Lets queued lines reach Electron, but never waits forever for a reader
+  // that stopped reading.
+  const auto finish_output = [&writer]() {
+    if (close_output(2'000)) {
+      writer.join();
+      return true;
+    }
+    writer.detach();
+    return false;
+  };
+  if (!dry_run) {
+    mouse_hook = SetWindowsHookExW(WH_MOUSE_LL, mouse_proc, GetModuleHandleW(nullptr), 0);
+    keyboard_hook = SetWindowsHookExW(WH_KEYBOARD_LL, keyboard_proc, GetModuleHandleW(nullptr), 0);
+    if (!mouse_hook || !keyboard_hook) {
+      emit("{\"type\":\"fatal\",\"error\":\"input-hook-install-failed\"}");
+      if (mouse_hook) UnhookWindowsHookEx(mouse_hook);
+      if (keyboard_hook) UnhookWindowsHookEx(keyboard_hook);
+      if (!finish_output()) ExitProcess(2);
+      return 2;
+    }
   }
 
-  emit("{\"type\":\"ready\"}");
+  emit(dry_run ? "{\"type\":\"ready\",\"dryRun\":true}" : "{\"type\":\"ready\"}");
   const HWND session_window = create_session_window();
   pin_controller = create_pin_controller();
   clipboard_window = CreateWindowExW(0, L"STATIC", L"DockwispClipboard", 0, 0, 0, 0, 0,
                                      HWND_MESSAGE, nullptr, GetModuleHandleW(nullptr), nullptr);
+  std::thread sampler(eyedropper_loop);
   std::thread reader(command_loop);
-  MSG message{};
   while (running && GetMessageW(&message, nullptr, 0, 0) > 0) {
     if (message.hwnd == nullptr && message.message == kRightReplayMessage) {
       flush_right_replay();
+      continue;
+    }
+    if (message.hwnd == nullptr && message.message == kEyedropperMoveMessage) {
+      eyedropper_nudge(message.wParam, message.lParam);
+      continue;
+    }
+    if (message.hwnd == nullptr && message.message == kEyedropperResetMessage) {
+      eyedropper_reset_swallowed(static_cast<long long>(message.lParam));
+      continue;
+    }
+    if (dry_run && message.hwnd == nullptr && message.message == kEyedropperSimulateMessage) {
+      // Dry-run tests: the same end request a hook or the session window makes.
+      // Out-of-range values behave like stop, matching eyedropper_end_name.
+      const WPARAM value = message.wParam;
+      const EyedropperEnd reason =
+          value <= static_cast<WPARAM>(EyedropperEnd::exit)
+              ? static_cast<EyedropperEnd>(value)
+              : EyedropperEnd::stop;
+      request_eyedropper_end(reason, steady_ms());
       continue;
     }
     TranslateMessage(&message);
@@ -1799,6 +2699,12 @@ int main() {
   }
 
   running = false;
+  // The hooks go first, so nothing below can stall system input.
+  if (mouse_hook) UnhookWindowsHookEx(mouse_hook);
+  if (keyboard_hook) UnhookWindowsHookEx(keyboard_hook);
+  // stdin closed (Electron gone) or quit: never leave the pipette cursor behind.
+  eyedropper_finish(EyedropperEnd::exit);
+  eyedropper_wake.notify_all();
   unpin_all();
   if (pin_controller) {
     // Leave the handle value in place: a late SendMessageW from the reader
@@ -1810,8 +2716,9 @@ int main() {
     DestroyWindow(session_window);
   }
   if (clipboard_window) DestroyWindow(clipboard_window);
-  UnhookWindowsHookEx(mouse_hook);
-  UnhookWindowsHookEx(keyboard_hook);
+  if (sampler.joinable()) sampler.join();
   if (reader.joinable()) reader.join();
+  // The writer may still be stuck on a full pipe; end without waiting for it.
+  if (!finish_output()) ExitProcess(0);
   return 0;
 }

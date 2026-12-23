@@ -1717,14 +1717,18 @@ query.addEventListener("keydown", (event) => {
 document.addEventListener("dragover", (event) => {
   if (!settingsPanel.hidden) {
     event.preventDefault();
-    if (!contentDropZone?.contains(event.target)) event.dataTransfer.dropEffect = "none";
+    event.dataTransfer.dropEffect = "copy";
+    if (!contentDropZone?.contains(event.target)) settingsPanel.classList.add("is-drop-target");
     return;
   }
   event.preventDefault();
   searchBar.classList.add("drag-active");
 });
 document.addEventListener("dragleave", (event) => {
-  if (!settingsPanel.hidden) return;
+  if (!settingsPanel.hidden) {
+    if (!settingsPanel.contains(event.relatedTarget)) settingsPanel.classList.remove("is-drop-target");
+    return;
+  }
   if (event.relatedTarget === null) {
     searchBar.classList.remove("drag-active");
   }
@@ -1732,6 +1736,19 @@ document.addEventListener("dragleave", (event) => {
 document.addEventListener("drop", async (event) => {
   if (!settingsPanel.hidden) {
     event.preventDefault();
+    settingsPanel.classList.remove("is-drop-target");
+    const files = [...event.dataTransfer.files];
+    if (!files.length) return;
+    const paths = api.pathsForFiles(files).filter(Boolean);
+    if (!paths.length) return;
+    try {
+      const result = await api.addPaths(paths);
+      await loadCustomItems();
+      showHubPage("content");
+      reportCustomItemResult(result, "应用");
+    } catch (error) {
+      document.querySelector("#settings-status").textContent = error.message || String(error);
+    }
     return;
   }
   event.preventDefault();
@@ -1798,22 +1815,37 @@ if (contentDropZone) {
 }
 
 /* ---------- settings ---------- */
-const HUB_PAGES = new Set(["settings", "plugins", "toggles"]);
-let hubPage = "settings";
+const SETTINGS_PAGE_ALIASES = {
+  settings: "general",
+  general: "general",
+  hotkeys: "hotkeys",
+  translation: "translation",
+  clipboard: "clipboard",
+  record: "record",
+  content: "content",
+  phrases: "phrases",
+  web: "web",
+  bindings: "bindings",
+  plugins: "plugins",
+  toggles: "toggles",
+  about: "about",
+};
+let hubPage = "general";
 let pluginList = [];
 let customItems = [];
 
 function showHubPage(page = "settings") {
-  const next = HUB_PAGES.has(page) ? page : "settings";
+  const next = SETTINGS_PAGE_ALIASES[page] || "general";
   hubPage = next;
   for (const button of document.querySelectorAll(".nav-item[data-page]")) {
     const active = button.dataset.page === next;
     button.classList.toggle("is-active", active);
-    button.setAttribute("aria-current", active ? "page" : "false");
+    if (active) button.setAttribute("aria-current", "page");
+    else button.removeAttribute("aria-current");
   }
-  document.querySelector("#page-settings").hidden = next !== "settings";
-  document.querySelector("#page-plugins").hidden = next !== "plugins";
-  document.querySelector("#page-toggles").hidden = next !== "toggles";
+  for (const section of document.querySelectorAll("[data-settings-page]")) {
+    section.hidden = section.dataset.settingsPage !== next;
+  }
   if (next === "plugins") void loadPlugins();
   if (next === "toggles") void loadQuickToggles();
 }
@@ -2134,6 +2166,8 @@ function renderPluginGrid() {
   );
   grid.replaceChildren(...items.map(createPluginCard));
   empty.hidden = items.length > 0;
+  const navBadge = document.querySelector("#nav-count-plugins");
+  if (navBadge) navBadge.textContent = String(pluginList.length);
 }
 
 async function loadPlugins() {
@@ -2157,6 +2191,8 @@ function renderCustomItems() {
   if (!customItemsList || !customItemsEmpty || !customItemCount) return;
   customItemsList.replaceChildren();
   customItemCount.textContent = `${customItems.length} 项`;
+  const navBadge = document.querySelector("#nav-count-content");
+  if (navBadge) navBadge.textContent = String(customItems.length);
   customItemsEmpty.hidden = customItems.length > 0;
   for (const item of customItems) {
     const row = document.createElement("div");
@@ -2205,7 +2241,7 @@ function renderCustomItems() {
 /* ---------- editable settings lists (quick phrases, web shortcuts) ---------- */
 // A small form + list editor saved through updateSettings. `fields` maps item
 // keys to input elements; `describe` returns the row's title/badge/detail.
-function createListEditor({ key, form, fields, saveButton, cancelButton, list, empty, count, unit, addLabel, describe, validate }) {
+function createListEditor({ key, form, fields, saveButton, cancelButton, list, empty, count, navCount, unit, addLabel, describe, validate }) {
   if (!form || !list) return { render() {} };
   let items = [];
   let editingId = null;
@@ -2232,6 +2268,8 @@ function createListEditor({ key, form, fields, saveButton, cancelButton, list, e
     items = next || [];
     list.replaceChildren();
     count.textContent = `${items.length} ${unit}`;
+    const navBadge = navCount ? document.querySelector(navCount) : null;
+    if (navBadge) navBadge.textContent = String(items.length);
     empty.hidden = items.length > 0;
     for (const item of items) {
       const { title, badge, detail } = describe(item);
@@ -2244,13 +2282,10 @@ function createListEditor({ key, form, fields, saveButton, cancelButton, list, e
       head.className = "custom-item-title";
       const name = document.createElement("strong");
       name.textContent = title;
-      head.append(name);
-      if (badge) {
-        const tag = document.createElement("span");
-        tag.className = "custom-item-badge";
-        tag.textContent = badge;
-        head.append(tag);
-      }
+      const tag = document.createElement("span");
+      tag.className = "custom-item-badge";
+      tag.textContent = badge || "—";
+      head.append(name, tag);
       const line = document.createElement("div");
       line.className = "custom-item-path";
       line.textContent = detail;
@@ -2313,6 +2348,7 @@ const phraseEditor = createListEditor({
   list: document.querySelector("#phrase-list"),
   empty: document.querySelector("#phrase-empty"),
   count: document.querySelector("#phrase-count"),
+  navCount: "#nav-count-phrases",
   unit: "条",
   addLabel: "添加短语",
   describe: (item) => ({
@@ -2345,6 +2381,7 @@ const webEditor = createListEditor({
   list: document.querySelector("#web-list"),
   empty: document.querySelector("#web-empty"),
   count: document.querySelector("#web-count"),
+  navCount: "#nav-count-web",
   unit: "个",
   addLabel: "添加",
   describe: (item) => ({ title: item.title, badge: item.keyword, detail: item.url }),
@@ -2379,6 +2416,8 @@ function renderBindingList(list, failed = []) {
   const items = list || [];
   container.replaceChildren();
   document.querySelector("#binding-count").textContent = `${items.length} 个`;
+  const navBadge = document.querySelector("#nav-count-bindings");
+  if (navBadge) navBadge.textContent = String(items.length);
   document.querySelector("#binding-empty").hidden = items.length > 0;
   for (const binding of items) {
     const row = document.createElement("div");
@@ -2515,6 +2554,7 @@ async function openSettings(page = "settings") {
   const updateCurrent = document.querySelector("#update-current");
   if (updateCurrent) updateCurrent.textContent = settings.appVersion ? `v${settings.appVersion}` : "v—";
   await loadCustomItems();
+  if (page !== "plugins") void loadPlugins();
   showHubPage(page);
 }
 
@@ -2721,6 +2761,9 @@ document.querySelector("#refresh-plugins").addEventListener("click", async () =>
 document.querySelector("#plugin-search").addEventListener("input", renderPluginGrid);
 for (const button of document.querySelectorAll(".nav-item[data-page]")) {
   button.addEventListener("click", () => showHubPage(button.dataset.page));
+}
+for (const button of document.querySelectorAll("[data-goto-page]")) {
+  button.addEventListener("click", () => showHubPage(button.dataset.gotoPage));
 }
 document.querySelector("#add-item").addEventListener("click", async () => {
   try {

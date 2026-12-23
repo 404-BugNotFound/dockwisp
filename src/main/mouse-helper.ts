@@ -126,9 +126,10 @@ export class MouseHelper extends EventEmitter {
     super();
   }
 
-  start(): boolean {
+  /** `args`: extra helper flags, e.g. `--dry-run` (no input hooks, no cursor changes) for smoke tests. */
+  start(args: string[] = []): boolean {
     if (process.platform !== "win32" || !existsSync(this.executablePath)) return false;
-    this.process = spawn(this.executablePath, [], { windowsHide: true, stdio: "pipe" });
+    this.process = spawn(this.executablePath, args, { windowsHide: true, stdio: "pipe" });
     const lines = readline.createInterface({ input: this.process.stdout });
     lines.on("line", (line) => this.handleLine(line));
     this.process.stderr.on("data", (data) => this.emit("diagnostic", String(data)));
@@ -359,6 +360,51 @@ export class MouseHelper extends EventEmitter {
   async isRemoteSession(): Promise<boolean | null> {
     const response = await this.request("remote", [], 1_000);
     return response.ok && typeof response.remote === "boolean" ? response.remote : null;
+  }
+
+  /**
+   * Start the eyedropper: the helper swaps in the pipette cursor, takes left
+   * click, right click, Esc, the wheel and the arrow keys, and emits
+   * `eyedropper` events (frame / pick / end). Ends by itself after
+   * `timeoutMs` without input. Null when the helper does not know the command.
+   */
+  async startEyedropper(
+    zoom: number,
+    timeoutMs: number,
+    session: number,
+  ): Promise<{ cursor: boolean; already: boolean } | null> {
+    const response = (await this.request(
+      "eyedropper",
+      ["start", String(Math.round(zoom)), String(Math.round(timeoutMs)), String(Math.round(session))],
+      1_500,
+    )) as HelperResponse & { cursor?: boolean; already?: boolean };
+    if (!response.ok) return null;
+    return { cursor: response.cursor === true, already: response.already === true };
+  }
+
+  /** Without `session` the helper ends whatever runs; with it, only that session. */
+  async stopEyedropper(session?: number): Promise<void> {
+    await this.request("eyedropper", session === undefined ? ["stop"] : ["stop", String(Math.round(session))], 1_500);
+  }
+
+  /**
+   * After the helper died mid-eyedropper the pipette stays as the system
+   * cursor; a one-shot helper run puts the user's cursors back. It only acts
+   * when the helper's "cursor replaced" marker file is still there.
+   */
+  restoreCursorsAfterCrash(): void {
+    if (process.platform !== "win32" || !existsSync(this.executablePath)) return;
+    try {
+      const child = spawn(this.executablePath, ["--restore-cursors"], { windowsHide: true, stdio: "ignore" });
+      child.on("error", () => undefined);
+      child.unref();
+    } catch {
+      // Best effort; the next helper start restores the cursors too.
+    }
+  }
+
+  get running(): boolean {
+    return this.process !== null && this.ready;
   }
 
   async prepareWindow(handle: bigint | number): Promise<boolean> {

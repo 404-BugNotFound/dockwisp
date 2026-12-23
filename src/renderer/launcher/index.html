@@ -9,6 +9,7 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>Dockwisp</title>
     <link rel="stylesheet" href="styles.css" />
+    <script src="settings-index.js" defer></script>
     <script src="app.js" defer></script>
   </head>
   <body>
@@ -59,291 +60,592 @@
         </span>
         <div>
           <div class="brand-name">Dockwisp 中心</div>
-          <div class="title-caption">插件与设置</div>
+          <div class="title-caption">设置、插件与快捷开关</div>
         </div>
         <span class="drag-space"></span>
         <button id="settings-back" class="soft-button" type="button">完成</button>
       </div>
 
       <div class="hub-body">
-        <aside class="hub-nav" aria-label="功能导航">
-          <button class="nav-item is-active" type="button" data-page="settings">
-            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 15.5a3.5 3.5 0 1 0 0-7 3.5 3.5 0 0 0 0 7Z"/><path d="M19.4 15a1.7 1.7 0 0 0 .34 1.88l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06A1.7 1.7 0 0 0 15 19.4a1.7 1.7 0 0 0-1 .6 1.7 1.7 0 0 0-.4 1.1V21a2 2 0 1 1-4 0v-.1A1.7 1.7 0 0 0 8.6 19.4a1.7 1.7 0 0 0-1.88.34l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06A1.7 1.7 0 0 0 4.6 15a1.7 1.7 0 0 0-.6-1 1.7 1.7 0 0 0-1.1-.4H3a2 2 0 1 1 0-4h.1A1.7 1.7 0 0 0 4.6 8.6a1.7 1.7 0 0 0-.34-1.88l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06A1.7 1.7 0 0 0 9 4.6a1.7 1.7 0 0 0 1-.6 1.7 1.7 0 0 0 .4-1.1V3a2 2 0 1 1 4 0v.1A1.7 1.7 0 0 0 15 4.6a1.7 1.7 0 0 0 1.88-.34l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06A1.7 1.7 0 0 0 19.4 9c.12.38.33.72.6 1 .3.27.68.42 1.1.42H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5.58Z"/></svg>
-            <span>设置</span>
-          </button>
-          <button class="nav-item" type="button" data-page="plugins">
-            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M10 3h4v3a2 2 0 1 0 4 0h3v6h-2.5a2.5 2.5 0 1 0 0 5H21v4h-5v-2a2 2 0 1 0-4 0v2H3v-4h2a2.5 2.5 0 1 0 0-5H3V9h3a2 2 0 1 0 4 0V6h0Z"/></svg>
-            <span>插件</span>
-          </button>
-          <button class="nav-item" type="button" data-page="toggles">
-            <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="2" y="6" width="20" height="12" rx="6"/><circle cx="16" cy="12" r="3"/></svg>
-            <span>快捷开关</span>
-          </button>
-          <span class="nav-spacer"></span>
+        <aside class="hub-nav settings-nav" aria-label="设置导航">
+          <div class="nav-scroll">
+            <button class="nav-item" type="button" data-page="general">
+              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6h10M18 6h2M4 12h4M12 12h8M4 18h12"/><circle cx="16" cy="6" r="2"/><circle cx="10" cy="12" r="2"/><circle cx="18" cy="18" r="2"/></svg>
+              <span>通用</span>
+            </button>
+            <button class="nav-item" type="button" data-page="hotkeys">
+              <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="2.5" y="6" width="19" height="12" rx="2"/><path d="M6.5 10h.01M10 10h.01M14 10h.01M17.5 10h.01M7.5 14h9"/></svg>
+              <span>快捷键</span>
+            </button>
+            <div class="nav-group">功能</div>
+            <button class="nav-item" type="button" data-page="translation">
+              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 5h9M8.5 3v2M6 5c.8 3 3 5.5 6 7M11 5c-.8 3.5-3.2 6.3-7 8"/><path d="m13 20 4-9 4 9M14.5 17h5"/></svg>
+              <span>翻译</span>
+            </button>
+            <button class="nav-item" type="button" data-page="clipboard">
+              <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="5.5" y="4.5" width="13" height="16" rx="2"/><path d="M9 4.5h6v3H9z"/></svg>
+              <span>剪贴板</span>
+            </button>
+            <button class="nav-item" type="button" data-page="record">
+              <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="6" width="13" height="12" rx="2"/><path d="m16 10 5-3v10l-5-3"/></svg>
+              <span>截图与录屏</span>
+            </button>
+            <div class="nav-group">搜索</div>
+            <button class="nav-item" type="button" data-page="content">
+              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z"/></svg>
+              <span>本地内容</span>
+              <span class="nav-count" id="nav-count-content">0</span>
+            </button>
+            <button class="nav-item" type="button" data-page="phrases">
+              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 20h4L19 9a2.8 2.8 0 0 0-4-4L4 16Z"/></svg>
+              <span>快捷短语</span>
+              <span class="nav-count" id="nav-count-phrases">0</span>
+            </button>
+            <button class="nav-item" type="button" data-page="web">
+              <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3c2.5 2.6 3.8 5.6 3.8 9s-1.3 6.4-3.8 9c-2.5-2.6-3.8-5.6-3.8-9S9.5 5.6 12 3Z"/></svg>
+              <span>网页快开</span>
+              <span class="nav-count" id="nav-count-web">12</span>
+            </button>
+            <button class="nav-item" type="button" data-page="bindings">
+              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 12V4h8l10 10-8 8Z"/><circle cx="7.5" cy="8.5" r="1.3"/></svg>
+              <span>别名与快捷键</span>
+              <span class="nav-count" id="nav-count-bindings">0</span>
+            </button>
+            <div class="nav-group">扩展</div>
+            <button class="nav-item" type="button" data-page="plugins">
+              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M10 3h4v3a2 2 0 1 0 4 0h3v6h-2.5a2.5 2.5 0 1 0 0 5H21v4h-5v-2a2 2 0 1 0-4 0v2H3v-4h2a2.5 2.5 0 1 0 0-5H3V9h3a2 2 0 1 0 4 0V6Z"/></svg>
+              <span>插件</span>
+              <span class="nav-count" id="nav-count-plugins">0</span>
+            </button>
+            <button class="nav-item" type="button" data-page="toggles">
+              <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="2" y="6" width="20" height="12" rx="6"/><circle cx="16" cy="12" r="3"/></svg>
+              <span>快捷开关</span>
+            </button>
+            <button class="nav-item" type="button" data-page="about">
+              <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 11v5M12 8h.01"/></svg>
+              <span>关于与更新</span>
+            </button>
+          </div>
           <div class="nav-footer"><span>Dockwisp</span><span id="hub-version"></span></div>
         </aside>
 
-        <div class="hub-content">
-          <section id="page-settings" class="hub-page">
+        <main class="hub-content">
+          <section id="page-general" class="hub-page settings-page" data-settings-page="general">
             <div class="page-heading">
-              <h1>设置</h1>
-              <p>呼出方式、外观与翻译</p>
+              <div>
+                <h1>通用</h1>
+                <p>启动、外观与窗口行为</p>
+              </div>
             </div>
-            <div class="settings-grid">
-        <article class="setting-card launch-card">
-          <div class="card-heading">
-            <span class="card-icon">⌨</span>
-            <div><h2>呼出与启动</h2><p>配置全局入口和系统行为</p></div>
-          </div>
-          <div class="field-grid">
-            <label>
-              <span>全局快捷键</span>
-              <input id="hotkey" type="text" placeholder="Alt+Space" />
-            </label>
-            <label class="toggle-row">
-              <span><strong>开机启动</strong><small>登录 Windows 后自动运行</small></span>
-              <input id="launch-at-login" type="checkbox" class="toggle" />
-            </label>
-          </div>
-          <label class="full-row-field">
-            <span>截图快捷键</span>
-            <input id="screenshot-hotkey" type="text" placeholder="Alt+Shift+S" />
-          </label>
-          <label class="full-row-field">
-            <span>窗口置顶快捷键</span>
-            <input id="topmost-hotkey" type="text" placeholder="Ctrl+Alt+T" />
-          </label>
-          <label class="full-row-field">
-            <span>超级面板快捷键 <small>选中文字、链接或文件后按下，列出可用动作；留空则不注册</small></span>
-            <input id="super-panel-hotkey" type="text" placeholder="Ctrl+Alt+Space" />
-          </label>
-          <label class="toggle-row">
-            <span><strong>长按右键呼出超级面板</strong><small>默认关闭；短按仍是右键菜单，按住拖动不受影响</small></span>
-            <input id="right-long-press" type="checkbox" class="toggle" />
-          </label>
-          <label class="appearance-row">
-            <span>长按右键触发时间 <em id="right-long-press-value">2 秒</em></span>
-            <input id="right-long-press-ms" class="opacity-slider" type="range" min="1000" max="5000" step="1000" value="2000" />
-          </label>
-          <div class="position-row">
-            <span><strong>窗口位置</strong><small>拖动搜索栏边缘或尾部图标可移动并记住位置</small></span>
-            <button id="reset-position" class="soft-button" type="button">还原默认位置</button>
-          </div>
-          <div class="appearance-row">
-            <span>窗口拖动</span>
-            <div class="theme-switch drag-switch" id="window-drag-choices" role="group" aria-label="窗口拖动">
-              <button type="button" data-drag-choice="enabled" aria-pressed="true">允许拖动</button>
-              <button type="button" data-drag-choice="disabled" aria-pressed="false">禁止拖动</button>
-            </div>
-          </div>
-          <div class="health-row">
-            <span id="hotkey-state" class="health-badge">快捷键状态未知</span>
-            <span id="screenshot-hotkey-state" class="health-badge">截图快捷键状态未知</span>
-            <span id="topmost-hotkey-state" class="health-badge">置顶快捷键状态未知</span>
-            <span id="super-panel-hotkey-state" class="health-badge">超级面板快捷键状态未知</span>
-            <span id="helper-state" class="health-badge">输入服务状态未知</span>
-          </div>
-          <div class="appearance-row">
-            <span>外观</span>
-            <div class="theme-switch" id="theme-choices" role="group" aria-label="外观主题">
-              <button type="button" data-theme-choice="system" aria-pressed="true">跟随系统</button>
-              <button type="button" data-theme-choice="light" aria-pressed="false">浅色</button>
-              <button type="button" data-theme-choice="dark" aria-pressed="false">深色</button>
-            </div>
-          </div>
-          <label class="appearance-row">
-            <span>面板透明度 <em id="panel-transparency-value">12%</em></span>
-            <input id="panel-transparency" class="opacity-slider" type="range" min="0" max="40" step="1" value="12" />
-          </label>
-        </article>
 
-        <article class="setting-card translation-settings-card">
-          <div class="card-heading">
-            <span class="card-icon">译</span>
-            <div><h2>长按中键翻译</h2><p>长按中键读取选区并显示译文</p></div>
-          </div>
-          <label class="toggle-row prominent-toggle">
-            <span><strong>启用自动翻译</strong><small>选中文本后长按鼠标中键</small></span>
-            <input id="translation-enabled" type="checkbox" class="toggle" />
-          </label>
-          <div class="two-columns">
-            <label>
-              <span>长按阈值</span>
-              <div class="input-with-suffix"><input id="long-press" type="number" min="250" max="3000" step="50" /><em>ms</em></div>
-            </label>
-            <label>
-              <span>翻译提供器</span>
-              <select id="translation-provider">
-                <option value="mymemory">MyMemory · 免 Key</option>
-                <option value="libretranslate">LibreTranslate</option>
-              </select>
-            </label>
-          </div>
-          <label><span>接口地址</span><input id="translation-endpoint" type="url" /></label>
-          <label><span>API Key <small>可选</small></span><input id="translation-key" type="password" autocomplete="off" /></label>
-          <label><span>进程黑名单 <small>每行一个 exe</small></span><textarea id="process-blacklist" rows="2" placeholder="game.exe"></textarea></label>
-          <div id="translation-diagnostics" class="diagnostic-box">尚无中键诊断数据</div>
-        </article>
-
-        <article class="setting-card clipboard-settings-card">
-          <div class="card-heading">
-            <span class="card-icon">⎘</span>
-            <div><h2>剪贴板历史</h2><p>记录复制过的文本、文件和图片，加密保存在本机</p></div>
-          </div>
-          <label class="toggle-row prominent-toggle">
-            <span><strong>记录剪贴板历史</strong><small>文本/文件最多 500 条，图片 50 张，保留 30 天；密码管理器标记的内容不记录</small></span>
-            <input id="clipboard-enabled" type="checkbox" class="toggle" />
-          </label>
-          <label class="full-row-field">
-            <span>打开剪贴板历史的快捷键 <small>留空则不注册</small></span>
-            <input id="clipboard-hotkey" type="text" placeholder="Alt+V" />
-          </label>
-          <div class="health-row">
-            <span id="clipboard-hotkey-state" class="health-badge">剪贴板快捷键状态未知</span>
-          </div>
-          <div class="position-row">
-            <span><strong>清空历史</strong><small>删除全部已保存的记录</small></span>
-            <button id="clear-clipboard" class="soft-button" type="button">清空</button>
-          </div>
-        </article>
-
-        <article class="setting-card content-card">
-          <div class="card-heading">
-            <span class="card-icon">✦</span>
-            <div><h2>内容与索引</h2><p>本地项目、索引与使用统计</p></div>
-          </div>
-          <div class="action-grid">
-            <button id="add-item" type="button"><span>＋</span><strong>添加本地应用</strong><small>EXE、快捷方式</small></button>
-            <button id="add-directory" type="button"><span>⌑</span><strong>添加索引目录</strong><small>扩展有限文件索引</small></button>
-            <button id="refresh-index" type="button"><span>↻</span><strong>刷新索引</strong><small>重新扫描全部来源</small></button>
-            <button id="clear-usage" type="button"><span>⌫</span><strong>清空使用统计</strong><small>重置频率排序</small></button>
-          </div>
-          <div id="content-drop-zone" class="content-drop-zone">
-            <span class="drop-mark">⇩</span>
-            <div><strong>拖放应用到这里</strong><small>支持一个或多个 EXE、快捷方式</small></div>
-          </div>
-          <div class="custom-items-heading">
-            <strong>已添加项目</strong>
-            <span id="custom-item-count">0 项</span>
-          </div>
-          <div id="custom-items-list" class="custom-items-list" role="list"></div>
-          <div id="custom-items-empty" class="custom-items-empty">尚未添加本地应用或索引目录</div>
-        </article>
-
-        <article class="setting-card phrases-card">
-          <div class="card-heading">
-            <span class="card-icon">✎</span>
-            <div><h2>快捷短语</h2><p>在搜索框输入缩写或标题，回车粘贴到之前的窗口</p></div>
-          </div>
-          <form id="phrase-form" class="entry-form">
-            <input id="phrase-abbr" type="text" placeholder="缩写，如 addr" spellcheck="false" autocomplete="off" />
-            <input id="phrase-title" type="text" placeholder="标题，如 公司地址" autocomplete="off" />
-            <textarea id="phrase-content" rows="3" placeholder="内容，可用 {date} {time} {datetime} {weekday} {clipboard}"></textarea>
-            <div class="entry-form-actions">
-              <button id="phrase-cancel" class="soft-button" type="button" hidden>取消编辑</button>
-              <button id="phrase-save" class="soft-button" type="submit">添加短语</button>
+            <div class="setting-group">
+              <div class="setting-group-title">启动与窗口</div>
+              <div class="setting-group-card">
+                <div class="setting-row">
+                  <div class="setting-row-text">
+                    <label class="setting-row-title" for="launch-at-login">开机启动</label>
+                    <div class="setting-row-desc">登录 Windows 后自动运行 Dockwisp</div>
+                  </div>
+                  <div class="setting-row-control">
+                    <input id="launch-at-login" type="checkbox" class="toggle" />
+                  </div>
+                </div>
+                <div class="setting-row">
+                  <div class="setting-row-text">
+                    <div class="setting-row-title">窗口位置</div>
+                    <div class="setting-row-desc">拖动搜索栏边缘或尾部图标可移动并记住位置</div>
+                  </div>
+                  <div class="setting-row-control">
+                    <button id="reset-position" class="soft-button" type="button">还原默认位置</button>
+                  </div>
+                </div>
+                <div class="setting-row">
+                  <div class="setting-row-text">
+                    <div class="setting-row-title">窗口拖动</div>
+                    <div class="setting-row-desc">按住搜索栏边缘或尾部图标移动窗口</div>
+                  </div>
+                  <div class="setting-row-control">
+                    <div class="theme-switch drag-switch" id="window-drag-choices" role="group" aria-label="窗口拖动">
+                      <button type="button" data-drag-choice="enabled" aria-pressed="true">允许拖动</button>
+                      <button type="button" data-drag-choice="disabled" aria-pressed="false">禁止拖动</button>
+                    </div>
+                  </div>
+                </div>
+                <div class="setting-row">
+                  <div class="setting-row-text">
+                    <div class="setting-row-title">输入服务</div>
+                    <div class="setting-row-desc">原生输入辅助服务状态，影响快捷键与中键取词</div>
+                  </div>
+                  <div class="setting-row-control">
+                    <span id="helper-state" class="health-badge">输入服务状态未知</span>
+                  </div>
+                </div>
+              </div>
             </div>
-          </form>
-          <div class="custom-items-heading">
-            <strong>已保存短语</strong>
-            <span id="phrase-count">0 条</span>
-          </div>
-          <div id="phrase-list" class="custom-items-list" role="list"></div>
-          <div id="phrase-empty" class="custom-items-empty">还没有快捷短语</div>
-        </article>
 
-        <article class="setting-card web-shortcuts-card">
-          <div class="card-heading">
-            <span class="card-icon">⌕</span>
-            <div><h2>网页快开</h2><p>输入「关键字 搜索词」，回车用默认浏览器打开</p></div>
-          </div>
-          <form id="web-form" class="entry-form">
-            <input id="web-keyword" type="text" placeholder="关键字，如 bd" spellcheck="false" autocomplete="off" />
-            <input id="web-title" type="text" placeholder="名称，如 百度" autocomplete="off" />
-            <input id="web-url" class="entry-wide" type="text" placeholder="https://www.baidu.com/s?wd={query}" spellcheck="false" autocomplete="off" />
-            <div class="entry-form-actions">
-              <button id="web-reset" class="soft-button" type="button">恢复默认</button>
-              <button id="web-cancel" class="soft-button" type="button" hidden>取消编辑</button>
-              <button id="web-save" class="soft-button" type="submit">添加</button>
-            </div>
-          </form>
-          <div class="custom-items-heading">
-            <strong>已配置</strong>
-            <span id="web-count">0 个</span>
-          </div>
-          <div id="web-list" class="custom-items-list" role="list"></div>
-          <div id="web-empty" class="custom-items-empty">没有网页快开</div>
-        </article>
-
-        <article class="setting-card bindings-card">
-          <div class="card-heading">
-            <span class="card-icon">⌘</span>
-            <div><h2>别名与快捷键</h2><p>在搜索结果上右键「设置别名/快捷键」添加</p></div>
-          </div>
-          <div class="custom-items-heading">
-            <strong>已绑定</strong>
-            <span id="binding-count">0 个</span>
-          </div>
-          <div id="binding-list" class="custom-items-list" role="list"></div>
-          <div id="binding-empty" class="custom-items-empty">还没有别名或快捷键</div>
-        </article>
-
-        <article class="setting-card record-settings-card">
-          <div class="card-heading">
-            <span class="card-icon">●</span>
-            <div><h2>录屏与视频</h2><p>录屏画质与视频工具箱</p></div>
-          </div>
-          <label>
-            <span>录屏画质 <small>越高越清晰，文件越大</small></span>
-            <select id="record-quality">
-              <option value="standard">标准 · 最高 16 Mbps</option>
-              <option value="high">高 · 最高 30 Mbps</option>
-              <option value="ultra">极高 · 最高 50 Mbps</option>
-            </select>
-          </label>
-          <label>
-            <span>FFmpeg 路径 <small>留空则自动查找</small></span>
-            <input id="ffmpeg-path" type="text" placeholder="C:\ffmpeg\bin\ffmpeg.exe" spellcheck="false" autocomplete="off" />
-          </label>
-          <div class="position-row">
-            <span><strong>选择 ffmpeg.exe</strong><small>视频工具箱使用</small></span>
-            <button id="browse-ffmpeg" class="soft-button" type="button">浏览…</button>
-          </div>
-        </article>
-
-        <article class="setting-card update-card full-width">
-          <div class="card-heading">
-            <span class="card-icon">⬆</span>
-            <div><h2>检查更新</h2><p>从 GitHub Release 获取最新版本</p></div>
-          </div>
-          <div class="update-row">
-            <span><strong>当前版本</strong><small id="update-current">v—</small></span>
-            <button id="check-update" class="soft-button" type="button">检查更新</button>
-          </div>
-          <div id="update-result" class="update-result" hidden>
-            <div class="update-result-head">
-              <span id="update-latest" class="update-latest"></span>
-              <span id="update-published" class="update-published"></span>
-            </div>
-            <pre id="update-notes" class="update-notes"></pre>
-            <div id="update-digest-warning" class="update-warning" hidden>
-              此版本未提供校验摘要，下载后无法验证完整性，请谨慎安装。
-            </div>
-            <div id="update-progress" class="update-progress" hidden>
-              <div class="update-progress-track"><div id="update-progress-bar" class="update-progress-bar"></div></div>
-              <span id="update-progress-label" class="update-progress-label">0%</span>
-            </div>
-            <div class="update-actions">
-              <button id="update-download" class="primary-button" type="button">下载并安装</button>
-              <button id="update-open-release" class="soft-button" type="button">查看发布页</button>
-            </div>
-          </div>
-          <div id="update-status" class="update-status" role="status"></div>
-        </article>
+            <div class="setting-group">
+              <div class="setting-group-title">外观</div>
+              <div class="setting-group-card">
+                <div class="setting-row">
+                  <div class="setting-row-text">
+                    <div class="setting-row-title">外观</div>
+                    <div class="setting-row-desc">跟随系统或固定使用浅色 / 深色</div>
+                  </div>
+                  <div class="setting-row-control">
+                    <div class="theme-switch" id="theme-choices" role="group" aria-label="外观主题">
+                      <button type="button" data-theme-choice="system" aria-pressed="true">跟随系统</button>
+                      <button type="button" data-theme-choice="light" aria-pressed="false">浅色</button>
+                      <button type="button" data-theme-choice="dark" aria-pressed="false">深色</button>
+                    </div>
+                  </div>
+                </div>
+                <div class="setting-row">
+                  <div class="setting-row-text">
+                    <label class="setting-row-title" for="panel-transparency">面板透明度</label>
+                    <div class="setting-row-desc">0% 为完全不透明，数值越大越透明</div>
+                  </div>
+                  <div class="setting-row-control">
+                    <span class="slider-wrap">
+                      <input id="panel-transparency" class="opacity-slider" type="range" min="0" max="40" step="1" value="12" />
+                      <em id="panel-transparency-value">12%</em>
+                    </span>
+                  </div>
+                </div>
+              </div>
             </div>
           </section>
 
-          <section id="page-plugins" class="hub-page" hidden>
+          <section id="page-hotkeys" class="hub-page settings-page" data-settings-page="hotkeys">
+            <div class="page-heading">
+              <div>
+                <h1>快捷键</h1>
+                <p>全局快捷键在任何窗口都可用；与其他快捷键冲突时不会保存</p>
+              </div>
+            </div>
+
+            <div class="setting-group">
+              <div class="setting-group-title">全局快捷键 <span>留空则不注册；点击输入框后输入组合键，如 Alt+Space</span></div>
+              <div class="setting-group-card">
+                <div class="setting-row">
+                  <div class="setting-row-text">
+                    <label class="setting-row-title" for="hotkey">呼出 Dockwisp</label>
+                    <div class="setting-row-desc">在任意窗口按下呼出搜索栏</div>
+                  </div>
+                  <div class="setting-row-control">
+                    <span id="hotkey-state" class="health-badge">快捷键状态未知</span>
+                    <input id="hotkey" class="input w-160" type="text" placeholder="Alt+Space" />
+                  </div>
+                </div>
+                <div class="setting-row">
+                  <div class="setting-row-text">
+                    <label class="setting-row-title" for="screenshot-hotkey">截图</label>
+                    <div class="setting-row-desc">截图与长截图</div>
+                  </div>
+                  <div class="setting-row-control">
+                    <span id="screenshot-hotkey-state" class="health-badge">截图快捷键状态未知</span>
+                    <input id="screenshot-hotkey" class="input w-160" type="text" placeholder="Alt+Shift+S" />
+                  </div>
+                </div>
+                <div class="setting-row">
+                  <div class="setting-row-text">
+                    <label class="setting-row-title" for="topmost-hotkey">窗口置顶</label>
+                    <div class="setting-row-desc">切换当前前台窗口的置顶状态</div>
+                  </div>
+                  <div class="setting-row-control">
+                    <span id="topmost-hotkey-state" class="health-badge">置顶快捷键状态未知</span>
+                    <input id="topmost-hotkey" class="input w-160" type="text" placeholder="Ctrl+Alt+T" />
+                  </div>
+                </div>
+                <div class="setting-row" data-depends-on="clipboardEnabled">
+                  <div class="setting-row-text">
+                    <label class="setting-row-title" for="clipboard-hotkey">打开剪贴板历史</label>
+                    <div class="setting-row-desc">留空则不注册；关闭剪贴板历史后不生效</div>
+                  </div>
+                  <div class="setting-row-control">
+                    <span id="clipboard-hotkey-state" class="health-badge">剪贴板快捷键状态未知</span>
+                    <input id="clipboard-hotkey" class="input w-160" type="text" placeholder="Alt+V" />
+                  </div>
+                </div>
+                <div class="setting-row">
+                  <div class="setting-row-text">
+                    <label class="setting-row-title" for="super-panel-hotkey">超级面板</label>
+                    <div class="setting-row-desc">选中文字、链接或文件后按下，列出可用动作；留空则不注册</div>
+                  </div>
+                  <div class="setting-row-control">
+                    <span id="super-panel-hotkey-state" class="health-badge">超级面板快捷键状态未知</span>
+                    <input id="super-panel-hotkey" class="input w-160" type="text" placeholder="Ctrl+Alt+Space" />
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <div class="setting-group">
+              <div class="setting-group-title">鼠标</div>
+              <div class="setting-group-card">
+                <div class="setting-row">
+                  <div class="setting-row-text">
+                    <label class="setting-row-title" for="right-long-press">长按右键呼出超级面板</label>
+                    <div class="setting-row-desc">短按仍是右键菜单，按住拖动不受影响</div>
+                  </div>
+                  <div class="setting-row-control">
+                    <input id="right-long-press" type="checkbox" class="toggle" />
+                  </div>
+                </div>
+                <div class="setting-row is-sub" data-depends-on="rightLongPressSuperPanel">
+                  <div class="setting-row-text">
+                    <label class="setting-row-title" for="right-long-press-ms">触发时间</label>
+                  </div>
+                  <div class="setting-row-control">
+                    <span class="slider-wrap">
+                      <input id="right-long-press-ms" class="opacity-slider" type="range" min="1000" max="5000" step="1000" value="2000" />
+                      <em id="right-long-press-value">2 秒</em>
+                    </span>
+                  </div>
+                </div>
+                <div class="setting-row">
+                  <div class="setting-row-text">
+                    <div class="setting-row-title">长按中键翻译</div>
+                    <div class="setting-row-desc">开关、阈值与提供器在「翻译」页设置</div>
+                  </div>
+                  <div class="setting-row-control">
+                    <button class="link-button" type="button" data-goto-page="translation">在「翻译」中设置</button>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </section>
+
+          <section id="page-translation" class="hub-page settings-page" data-settings-page="translation">
+            <div class="page-heading">
+              <div>
+                <h1>翻译</h1>
+                <p>长按中键读取选区并显示译文</p>
+              </div>
+            </div>
+
+            <div class="setting-group">
+              <div class="setting-group-title">长按中键翻译</div>
+              <div class="setting-group-card">
+                <div class="setting-row">
+                  <div class="setting-row-text">
+                    <label class="setting-row-title" for="translation-enabled">启用自动翻译</label>
+                    <div class="setting-row-desc">选中文本后长按鼠标中键</div>
+                  </div>
+                  <div class="setting-row-control">
+                    <input id="translation-enabled" type="checkbox" class="toggle" />
+                  </div>
+                </div>
+                <div class="setting-row is-sub" data-depends-on="translationEnabled">
+                  <div class="setting-row-text">
+                    <label class="setting-row-title" for="long-press">长按阈值</label>
+                    <div class="setting-row-desc">按住中键超过该时长才触发取词（250–3000 ms）</div>
+                  </div>
+                  <div class="setting-row-control">
+                    <span class="input-suffix">
+                      <input id="long-press" class="input w-96" type="number" min="250" max="3000" step="50" />
+                      <em>ms</em>
+                    </span>
+                  </div>
+                </div>
+                <div class="setting-row is-sub is-stack" data-depends-on="translationEnabled">
+                  <div class="setting-row-text">
+                    <label class="setting-row-title" for="process-blacklist">进程黑名单</label>
+                    <div class="setting-row-desc">每行一个 exe；在这些程序中长按中键不触发翻译</div>
+                  </div>
+                  <div class="setting-row-control">
+                    <textarea id="process-blacklist" class="textarea" rows="2" placeholder="game.exe"></textarea>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <div class="setting-group">
+              <div class="setting-group-title">翻译服务</div>
+              <div class="setting-group-card">
+                <div class="setting-row">
+                  <div class="setting-row-text">
+                    <label class="setting-row-title" for="translation-provider">翻译提供器</label>
+                    <div class="setting-row-desc">MyMemory 免 Key；LibreTranslate 可自建实例</div>
+                  </div>
+                  <div class="setting-row-control">
+                    <select id="translation-provider" class="select w-200">
+                      <option value="mymemory">MyMemory · 免 Key</option>
+                      <option value="libretranslate">LibreTranslate</option>
+                    </select>
+                  </div>
+                </div>
+                <div class="setting-row">
+                  <div class="setting-row-text">
+                    <label class="setting-row-title" for="translation-endpoint">接口地址</label>
+                    <div class="setting-row-desc">翻译服务的 HTTP 接口地址</div>
+                  </div>
+                  <div class="setting-row-control">
+                    <input id="translation-endpoint" class="input w-280" type="url" />
+                  </div>
+                </div>
+                <div class="setting-row">
+                  <div class="setting-row-text">
+                    <label class="setting-row-title" for="translation-key">API Key</label>
+                    <div class="setting-row-desc">可选；仅部分提供器需要</div>
+                  </div>
+                  <div class="setting-row-control">
+                    <input id="translation-key" class="input w-240" type="password" autocomplete="off" />
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <div class="setting-group">
+              <div class="setting-group-title">诊断</div>
+              <div class="setting-group-card">
+                <div class="setting-row is-stack">
+                  <div class="setting-row-text">
+                    <div class="setting-row-title">中键诊断</div>
+                    <div class="setting-row-desc">最近一次长按中键的运行时数据</div>
+                  </div>
+                  <div class="setting-row-control">
+                    <div id="translation-diagnostics" class="diagnostic-box">尚无中键诊断数据</div>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </section>
+
+          <section id="page-clipboard" class="hub-page settings-page" data-settings-page="clipboard">
+            <div class="page-heading">
+              <div>
+                <h1>剪贴板</h1>
+                <p>记录复制过的文本、文件和图片，加密保存在本机</p>
+              </div>
+            </div>
+
+            <div class="setting-group">
+              <div class="setting-group-title">剪贴板历史</div>
+              <div class="setting-group-card">
+                <div class="setting-row">
+                  <div class="setting-row-text">
+                    <label class="setting-row-title" for="clipboard-enabled">记录剪贴板历史</label>
+                    <div class="setting-row-desc">文本/文件最多 500 条，图片 50 张，保留 30 天；密码管理器标记的内容不记录</div>
+                  </div>
+                  <div class="setting-row-control">
+                    <input id="clipboard-enabled" type="checkbox" class="toggle" />
+                  </div>
+                </div>
+                <div class="setting-row">
+                  <div class="setting-row-text">
+                    <div class="setting-row-title">快捷键</div>
+                    <div class="setting-row-desc">打开剪贴板历史的全局快捷键在「快捷键」页统一设置</div>
+                  </div>
+                  <div class="setting-row-control">
+                    <button class="link-button" type="button" data-goto-page="hotkeys">在「快捷键」中设置</button>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <div class="setting-group">
+              <div class="setting-group-title">历史记录</div>
+              <div class="setting-group-card">
+                <div class="setting-row">
+                  <div class="setting-row-text">
+                    <div class="setting-row-title">清空历史</div>
+                    <div class="setting-row-desc">删除全部已保存的剪贴板记录</div>
+                  </div>
+                  <div class="setting-row-control">
+                    <button id="clear-clipboard" class="soft-button" type="button">清空…</button>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </section>
+
+          <section id="page-record" class="hub-page settings-page" data-settings-page="record">
+            <div class="page-heading">
+              <div>
+                <h1>截图与录屏</h1>
+                <p>截图快捷键、录屏画质与视频工具箱</p>
+              </div>
+            </div>
+
+            <div class="setting-group">
+              <div class="setting-group-title">截图</div>
+              <div class="setting-group-card">
+                <div class="setting-row">
+                  <div class="setting-row-text">
+                    <div class="setting-row-title">截图快捷键</div>
+                    <div class="setting-row-desc">截图与长截图的全局快捷键在「快捷键」页统一设置</div>
+                  </div>
+                  <div class="setting-row-control">
+                    <button class="link-button" type="button" data-goto-page="hotkeys">在「快捷键」中设置</button>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <div class="setting-group">
+              <div class="setting-group-title">录屏与视频</div>
+              <div class="setting-group-card">
+                <div class="setting-row">
+                  <div class="setting-row-text">
+                    <label class="setting-row-title" for="record-quality">录屏画质</label>
+                    <div class="setting-row-desc">越高越清晰，文件越大</div>
+                  </div>
+                  <div class="setting-row-control">
+                    <select id="record-quality" class="select w-240">
+                      <option value="standard">标准 · 最高 16 Mbps</option>
+                      <option value="high">高 · 最高 30 Mbps</option>
+                      <option value="ultra">极高 · 最高 50 Mbps</option>
+                    </select>
+                  </div>
+                </div>
+                <div class="setting-row">
+                  <div class="setting-row-text">
+                    <label class="setting-row-title" for="ffmpeg-path">FFmpeg 路径</label>
+                    <div class="setting-row-desc">留空则自动查找；视频工具箱使用</div>
+                  </div>
+                  <div class="setting-row-control">
+                    <input id="ffmpeg-path" class="input w-280" type="text" placeholder="C:\ffmpeg\bin\ffmpeg.exe" spellcheck="false" autocomplete="off" />
+                    <button id="browse-ffmpeg" class="soft-button" type="button">浏览…</button>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </section>
+
+          <section id="page-content" class="hub-page settings-page" data-settings-page="content">
+            <div class="page-heading page-heading-row">
+              <div>
+                <h1>本地内容</h1>
+                <p>添加本地应用与索引目录；把应用拖到设置窗口任意位置也会添加到这里</p>
+              </div>
+              <div class="page-actions">
+                <button id="add-directory" class="soft-button" type="button">添加索引目录</button>
+                <button id="add-item" class="soft-button primary-button" type="button">添加应用</button>
+              </div>
+            </div>
+
+            <div class="list-toolbar">
+              <button id="refresh-index" class="soft-button small" type="button">刷新索引</button>
+              <button id="clear-usage" class="soft-button small" type="button">清空使用统计</button>
+              <span class="toolbar-note">拖放支持一个或多个 EXE、快捷方式</span>
+            </div>
+
+            <div id="content-drop-zone" class="content-drop-zone">
+              <span class="drop-mark">⇩</span>
+              <div>
+                <strong>拖放应用到设置窗口任意位置</strong>
+                <small>支持一个或多个 EXE、快捷方式；添加后自动跳到本页</small>
+              </div>
+            </div>
+
+            <div class="list-card">
+              <div class="list-head list-head-content">
+                <span>名称</span>
+                <span>类型</span>
+                <span>路径</span>
+                <span></span>
+              </div>
+              <div id="custom-items-list" class="custom-items-list settings-list" role="list"></div>
+              <div id="custom-items-empty" class="custom-items-empty">尚未添加本地应用或索引目录</div>
+              <div class="list-foot"><span>已添加项目</span><span id="custom-item-count">0 项</span></div>
+            </div>
+          </section>
+
+          <section id="page-phrases" class="hub-page settings-page" data-settings-page="phrases">
+            <div class="page-heading">
+              <div>
+                <h1>快捷短语</h1>
+                <p>在搜索框输入缩写或标题，回车粘贴到之前的窗口</p>
+              </div>
+            </div>
+
+            <form id="phrase-form" class="entry-form">
+              <div class="edit-grid edit-grid-phrase">
+                <input id="phrase-abbr" class="input" type="text" placeholder="缩写，如 addr" spellcheck="false" autocomplete="off" />
+                <input id="phrase-title" class="input" type="text" placeholder="标题，如 公司地址" autocomplete="off" />
+                <textarea id="phrase-content" class="textarea" rows="3" placeholder="内容，可用 {date} {time} {datetime} {weekday} {clipboard}"></textarea>
+              </div>
+              <div class="edit-actions">
+                <span class="edit-hint">缩写和标题至少填一个；缩写不能重复</span>
+                <div class="edit-buttons">
+                  <button id="phrase-cancel" class="soft-button small" type="button" hidden>取消编辑</button>
+                  <button id="phrase-save" class="soft-button small primary-button" type="submit">添加短语</button>
+                </div>
+              </div>
+            </form>
+
+            <div class="list-card">
+              <div class="list-head list-head-list">
+                <span>标题</span>
+                <span>缩写</span>
+                <span>内容</span>
+                <span></span>
+              </div>
+              <div id="phrase-list" class="custom-items-list settings-list" role="list"></div>
+              <div id="phrase-empty" class="custom-items-empty">还没有快捷短语</div>
+              <div class="list-foot"><span>已保存短语</span><span id="phrase-count">0 条</span></div>
+            </div>
+          </section>
+
+          <section id="page-web" class="hub-page settings-page" data-settings-page="web">
+            <div class="page-heading page-heading-row">
+              <div>
+                <h1>网页快开</h1>
+                <p>在搜索框输入「关键字 搜索词」，回车用默认浏览器打开</p>
+              </div>
+              <div class="page-actions">
+                <button id="web-reset" class="soft-button" type="button">恢复默认</button>
+              </div>
+            </div>
+
+            <form id="web-form" class="entry-form">
+              <div class="edit-grid edit-grid-web">
+                <input id="web-keyword" class="input" type="text" placeholder="关键字，如 bd" spellcheck="false" autocomplete="off" />
+                <input id="web-title" class="input" type="text" placeholder="名称，如 百度" autocomplete="off" />
+                <input id="web-url" class="input" type="text" placeholder="https://www.baidu.com/s?wd={query}" spellcheck="false" autocomplete="off" />
+              </div>
+              <div class="edit-actions">
+                <span class="edit-hint">关键字不能重复；网址需以 http:// 或 https:// 开头，用 {query} 表示搜索词</span>
+                <div class="edit-buttons">
+                  <button id="web-cancel" class="soft-button small" type="button" hidden>取消编辑</button>
+                  <button id="web-save" class="soft-button small primary-button" type="submit">添加</button>
+                </div>
+              </div>
+            </form>
+
+            <div class="list-card">
+              <div class="list-head list-head-list">
+                <span>名称</span>
+                <span>关键字</span>
+                <span>网址（{query} 为搜索词）</span>
+                <span></span>
+              </div>
+              <div id="web-list" class="custom-items-list settings-list" role="list"></div>
+              <div id="web-empty" class="custom-items-empty">没有网页快开</div>
+              <div class="list-foot"><span>已配置</span><span id="web-count">0 个</span></div>
+            </div>
+          </section>
+
+          <section id="page-bindings" class="hub-page settings-page" data-settings-page="bindings">
+            <div class="page-heading">
+              <div>
+                <h1>别名与快捷键</h1>
+                <p>在搜索结果上右键「设置别名/快捷键」添加；这里只列出已绑定的项目</p>
+              </div>
+            </div>
+
+            <div class="list-card">
+              <div class="list-head list-head-bindings">
+                <span>目标与快捷键</span>
+                <span>操作</span>
+              </div>
+              <div id="binding-list" class="custom-items-list bindings-list" role="list"></div>
+              <div id="binding-empty" class="custom-items-empty">还没有别名或快捷键</div>
+              <div class="list-foot"><span>已绑定</span><span id="binding-count">0 个</span></div>
+            </div>
+          </section>
+
+          <section id="page-plugins" class="hub-page settings-page" data-settings-page="plugins">
             <div class="page-heading page-heading-row">
               <div>
                 <h1>插件</h1>
@@ -361,17 +663,67 @@
             </div>
             <div id="plugin-grid" class="plugin-grid" role="list"></div>
             <div id="plugin-empty" class="plugin-empty" hidden>没有找到匹配的插件</div>
+            <div id="plugin-detail" class="plugin-detail" hidden>
+              <!-- 插件详情页占位：后续在这里显示插件说明、来源目录与插件声明的设置行 -->
+            </div>
           </section>
 
-          <section id="page-toggles" class="hub-page" hidden>
+          <section id="page-toggles" class="hub-page settings-page" data-settings-page="toggles">
             <div class="page-heading">
-              <h1>快捷开关</h1>
-              <p>一键调整常用系统设置</p>
+              <div>
+                <h1>快捷开关</h1>
+                <p>一键调整常用系统设置</p>
+              </div>
             </div>
             <div id="quick-toggle-list" class="quick-toggle-sections"></div>
             <div id="quick-toggle-note" class="quick-toggle-note" hidden></div>
           </section>
-        </div>
+
+          <section id="page-about" class="hub-page settings-page" data-settings-page="about">
+            <div class="page-heading">
+              <div>
+                <h1>关于与更新</h1>
+                <p>版本信息与检查更新</p>
+              </div>
+            </div>
+
+            <div class="setting-group">
+              <div class="setting-group-title">当前版本</div>
+              <div class="setting-group-card">
+                <div class="setting-row">
+                  <div class="setting-row-text">
+                    <div class="setting-row-title">Dockwisp</div>
+                    <div class="setting-row-desc">从 GitHub Release 获取最新版本</div>
+                  </div>
+                  <div class="setting-row-control">
+                    <small id="update-current" class="version-chip">v—</small>
+                    <button id="check-update" class="soft-button" type="button">检查更新</button>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <div id="update-result" class="update-result" hidden>
+              <div class="update-result-head">
+                <span id="update-latest" class="update-latest"></span>
+                <span id="update-published" class="update-published"></span>
+              </div>
+              <pre id="update-notes" class="update-notes"></pre>
+              <div id="update-digest-warning" class="update-warning" hidden>
+                此版本未提供校验摘要，下载后无法验证完整性，请谨慎安装。
+              </div>
+              <div id="update-progress" class="update-progress" hidden>
+                <div class="update-progress-track"><div id="update-progress-bar" class="update-progress-bar"></div></div>
+                <span id="update-progress-label" class="update-progress-label">0%</span>
+              </div>
+              <div class="update-actions">
+                <button id="update-download" class="primary-button" type="button">下载并安装</button>
+                <button id="update-open-release" class="soft-button" type="button">查看发布页</button>
+              </div>
+            </div>
+            <div id="update-status" class="update-status" role="status"></div>
+          </section>
+        </main>
       </div>
 
       <div class="settings-footer">

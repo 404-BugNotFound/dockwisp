@@ -1,4 +1,4 @@
-import { app, BrowserWindow, clipboard, dialog, nativeImage, safeStorage, screen, shell } from "electron";
+import { app, BrowserWindow, clipboard, dialog, nativeImage, Notification, safeStorage, screen, shell } from "electron";
 import { execFile } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, writeFileSync } from "node:fs";
@@ -7,7 +7,7 @@ import path from "node:path";
 import jsQR from "jsqr";
 import QRCode from "qrcode";
 import { planRenames, previewRename, type RenameRules, DEFAULT_RENAME_RULES } from "../core/batch-rename";
-import { colorFormats } from "../core/color-format";
+import { clampColor, colorFormats, normalizeColorFormatKey, type ColorFormatKey, type RgbColor } from "../core/color-format";
 import { clampQuality, type CompressFormat, type ResizeOptions } from "../core/file-actions";
 import { hashFile, isProcessableImage, processImage, type FileHashes, type ImageJob, type ImageJobResult } from "./file-actions";
 import {
@@ -22,10 +22,12 @@ import { formatJson, type JsonFormatOptions } from "../core/json-format";
 import { testRegexSafely } from "../core/regex-tester";
 import { normalizeNotes, NOTE_COLORS, NOTE_LIMIT, noteTitle, type StickyNote } from "../core/sticky-notes";
 import type { PickResult, ScreenshotController } from "./screenshot-controller";
+import type { EyedropperController } from "./eyedropper-controller";
 import {
   createToolWindow,
   focusWindow,
   initToolWindows,
+  resolveToolTheme,
   sendToolState,
   SingleToolWindow,
 } from "./tool-windows";
@@ -81,21 +83,22 @@ export class ToolsController {
   constructor(
     private readonly settings: SettingsStore,
     private readonly screenshot: ScreenshotController,
+    private readonly eyedropper: EyedropperController | null = null,
   ) {
     initToolWindows(settings);
     this.color = new SingleToolWindow({
       page: "color",
       title: "取色器",
-      width: 380,
-      height: 460,
+      width: 360,
+      height: 560,
       minWidth: 340,
-      minHeight: 400,
+      minHeight: 480,
       handlers: {
         pick: () => this.pickColor(),
-        formats: (payload) => {
-          const data = (payload ?? {}) as Record<string, unknown>;
-          const [r, g, b] = [data.r, data.g, data.b].map((v) => Math.max(0, Math.min(255, Math.round(Number(v) || 0))));
-          return colorFormats({ r, g, b });
+        formats: (payload) => colorFormats(clampColor((payload ?? {}) as Record<string, unknown>)),
+        setCopyFormat: (payload) => {
+          this.settings.update({ colorCopyFormat: normalizeColorFormatKey(payload) });
+          return this.copyFormat();
         },
       },
     });
@@ -339,12 +342,12 @@ export class ToolsController {
   }
 
   openColorPicker(): void {
-    this.color.open({ history: this.colorHistory });
+    this.color.open({ history: this.colorHistory, copyFormat: this.copyFormat() });
   }
 
-  /** Straight to the overlay; the color window opens with the result. */
+  /** Straight to the eyedropper; only a hint next to the cursor after the pick. */
   pickColorDirect(): void {
-    this.screenshot.openPicker("color", (result) => this.onColorPicked(result));
+    this.pickColor(false);
   }
 
   openQrCode(text = ""): void {
@@ -414,25 +417,89 @@ export class ToolsController {
 
   // ---------------------------------------------------------------- color
 
-  private pickColor(): boolean {
-    const window = this.color.current;
+  /**
+   * Screen color pick. Uses the live eyedropper when the helper supports it,
+   * otherwise the frozen full-screen picker. `fromWindow`: started from the
+   * color window, which comes back (without focus) after the pick.
+   */
+  private pickColor(fromWindow = true): boolean {
+    const window = fromWindow ? this.color.current : null;
     window?.hide();
-    this.screenshot.openPicker(
-      "color",
-      (result) => this.onColorPicked(result),
-      () => {
-        if (window && !window.isDestroyed()) focusWindow(window);
-      },
-    );
+    const restoreWindow = () => {
+      if (window && !window.isDestroyed()) window.showInactive();
+    };
+    const fallback = () =>
+      this.screenshot.openPicker(
+        "color",
+        (result) => this.onColorPicked(result),
+        () => {
+          if (window && !window.isDestroyed()) focusWindow(window);
+        },
+      );
+    if (!this.eyedropper) {
+      fallback();
+      return true;
+    }
+    let picked: RgbColor | null = null;
+    void this.eyedropper
+      .start({
+        onPick: (color) => {
+          picked = color;
+          return this.rememberColor(color);
+        },
+        onEnd: (reason) => {
+          if (reason === "unreadable") {
+            this.eyedropperNotice("远程桌面窗口未显示，无法读取屏幕");
+          }
+          if (picked && window && !window.isDestroyed()) {
+            sendToolState(window, { picked, history: this.colorHistory, copyFormat: this.copyFormat() });
+          }
+          if (window) restoreWindow();
+        },
+      })
+      .then((started) => {
+        if (!started) fallback();
+      });
     return true;
+  }
+
+  private copyFormat(): ColorFormatKey {
+    return this.settings.get().colorCopyFormat;
+  }
+
+  /** Copy a picked color in the chosen format, add it to the history; returns the copied text. */
+  private rememberColor(color: RgbColor): string {
+    const formats = colorFormats(color);
+    this.colorHistory = [formats.hex, ...this.colorHistory.filter((item) => item !== formats.hex)].slice(0, 16);
+    const text = formats[this.copyFormat()];
+    clipboard.writeText(text);
+    const window = this.color.current;
+    if (window && window.isVisible()) {
+      sendToolState(window, { history: this.colorHistory, copyFormat: this.copyFormat() });
+    }
+    return text;
+  }
+
+  private eyedropperNotice(message: string): void {
+    const window = this.color.current;
+    if (window && !window.isDestroyed()) {
+      window.webContents.send("tool:state", { theme: resolveToolTheme(), notice: message });
+      return;
+    }
+    // Non-blocking on purpose: a modal box would stall the main process,
+    // including the reader of the helper's output.
+    if (Notification.isSupported()) {
+      new Notification({ title: "屏幕取色失败", body: message, silent: true }).show();
+      return;
+    }
+    void dialog.showMessageBox({ type: "warning", title: "屏幕取色失败", message }).catch(() => undefined);
   }
 
   private onColorPicked(result: PickResult): void {
     if (result.kind !== "color") return;
-    const formats = colorFormats(result);
-    this.colorHistory = [formats.hex, ...this.colorHistory.filter((item) => item !== formats.hex)].slice(0, 16);
-    clipboard.writeText(formats.hex);
-    this.color.open({ picked: { r: result.r, g: result.g, b: result.b }, history: this.colorHistory });
+    const color = { r: result.r, g: result.g, b: result.b };
+    this.rememberColor(color);
+    this.color.open({ picked: color, history: this.colorHistory, copyFormat: this.copyFormat() });
   }
 
   // ---------------------------------------------------------------- QR

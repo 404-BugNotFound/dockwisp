@@ -18,6 +18,7 @@ const WINDOWS: { preload: string; pages: string[] | "tools"; owner: string }[] =
   { preload: "tool", pages: "tools", owner: "tool-windows.ts" },
   { preload: "convert", pages: ["convert/index.html"], owner: "convert-controller.ts" },
   { preload: "diff", pages: ["diff/index.html"], owner: "diff-controller.ts" },
+  { preload: "eyedropper", pages: ["eyedropper/index.html"], owner: "eyedropper-controller.ts" },
   { preload: "hosts", pages: ["hosts/index.html"], owner: "hosts-controller.ts" },
   { preload: "lan-transfer", pages: ["lan-transfer/index.html"], owner: "lan-transfer-controller.ts" },
   { preload: "longshot", pages: ["longshot/index.html"], owner: "long-capture.ts" },

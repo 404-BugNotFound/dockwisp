@@ -10,27 +10,42 @@
     <script src="color.js" defer></script>
   </head>
   <body>
-    <header class="topbar">
-      <span class="brand">取色器</span>
-      <div class="spacer"></div>
-      <button id="pick" class="soft-button primary" type="button" title="从屏幕取色 (Space)">屏幕取色</button>
-    </header>
     <main class="color-main">
-      <div class="swatch-row">
-        <div id="swatch" class="swatch"></div>
-        <input id="native" type="color" value="#3c78e6" title="调色板" />
+      <div id="hero" class="hero">
+        <label class="palette" title="调色板">
+          调色板
+          <input id="native" type="color" value="#3c78e6" />
+        </label>
+        <div id="hero-hex" class="hero-hex mono">#3C78E6</div>
+        <div id="hero-note" class="hero-note">单击下方按钮从屏幕取色</div>
       </div>
+      <button id="pick" class="pick" type="button" title="从屏幕取色 (Space)">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 21l1.3-4.4 9.4-9.4 3.1 3.1-9.4 9.4z" /><path d="M13.7 7.2l2.6-2.6a2.2 2.2 0 0 1 3.1 3.1l-2.6 2.6" /></svg>
+        屏幕取色 <kbd>Space</kbd>
+      </button>
       <div class="formats">
-        <button class="format" data-key="hex" type="button"><span class="format-label">HEX</span><span class="format-value mono" id="hex"></span></button>
-        <button class="format" data-key="rgb" type="button"><span class="format-label">RGB</span><span class="format-value mono" id="rgb"></span></button>
-        <button class="format" data-key="hsl" type="button"><span class="format-label">HSL</span><span class="format-value mono" id="hsl"></span></button>
+        <div class="format" data-key="hex">
+          <span class="format-label">HEX</span>
+          <button class="format-value mono" id="hex" type="button" title="复制"></button>
+          <button class="format-default" type="button" title="单击取色时复制这个格式"></button>
+          <button class="format-copy" type="button" title="复制 HEX"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="8" y="8" width="12" height="12" rx="2" /><path d="M16 8V6a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h2" /></svg></button>
+        </div>
+        <div class="format" data-key="rgb">
+          <span class="format-label">RGB</span>
+          <button class="format-value mono" id="rgb" type="button" title="复制"></button>
+          <button class="format-default" type="button" title="单击取色时复制这个格式"></button>
+          <button class="format-copy" type="button" title="复制 RGB"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="8" y="8" width="12" height="12" rx="2" /><path d="M16 8V6a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h2" /></svg></button>
+        </div>
+        <div class="format" data-key="hsl">
+          <span class="format-label">HSL</span>
+          <button class="format-value mono" id="hsl" type="button" title="复制"></button>
+          <button class="format-default" type="button" title="单击取色时复制这个格式"></button>
+          <button class="format-copy" type="button" title="复制 HSL"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="8" y="8" width="12" height="12" rx="2" /><path d="M16 8V6a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h2" /></svg></button>
+        </div>
       </div>
-      <div class="card-title">最近取色</div>
+      <div class="section-title">最近取色<span>单击复制 · 最多 16 个</span></div>
       <div id="history" class="history"></div>
+      <div class="foot"><span>Esc 关闭</span><span>右键或 Esc 退出吸管</span></div>
     </main>
-    <footer class="statusbar">
-      <span>点击格式即可复制；屏幕取色后自动复制 HEX</span>
-      <span>Esc 关闭</span>
-    </footer>
   </body>
 </html>
