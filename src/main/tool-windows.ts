@@ -1,5 +1,7 @@
 import { BrowserWindow, clipboard, ipcMain, nativeTheme, screen } from "electron";
 import path from "node:path";
+import { diagLog } from "./diag-log";
+import { formatPageProblem, PageProblemLimiter, type PageProblem } from "./page-diagnostics";
 import { SettingsStore } from "./settings";
 
 export type ToolTheme = "light" | "dark";
@@ -20,6 +22,10 @@ export interface ToolWindowOptions {
   skipTaskbar?: boolean;
   bounds?: { x: number; y: number; width: number; height: number };
   handlers: Record<string, ToolHandler>;
+  /** Diagnostic log for page errors: logs/<logName>.log. Defaults to "tools". */
+  logName?: string;
+  /** Never shown and never focusable (smoke test). */
+  hidden?: boolean;
 }
 
 interface Entry {
@@ -31,6 +37,52 @@ interface Entry {
 const entries = new Map<number, Entry>();
 let ipcReady = false;
 let settingsStore: SettingsStore | null = null;
+const problemLimiter = new PageProblemLimiter();
+export const UNKNOWN_METHOD = "未知操作：";
+
+function logPageProblem(logName: string, problem: PageProblem): void {
+  const text = formatPageProblem(problem);
+  const line = problemLimiter.admit(text, Date.now(), `${logName} ${text}`);
+  if (line) diagLog(logName, line);
+}
+
+/**
+ * Log script errors, a failed preload or load, and a crashed renderer. Only
+ * the error text and its file:line are logged, never page content.
+ */
+function watchPageProblems(window: BrowserWindow, page: string, logName: string): void {
+  const contents = window.webContents;
+  contents.on("console-message", (details) => {
+    if (details.level !== "error") return;
+    logPageProblem(logName, {
+      page,
+      kind: "console-error",
+      message: details.message,
+      source: details.sourceId,
+      line: details.lineNumber,
+    });
+  });
+  contents.on("preload-error", (_event, preloadPath, error) => {
+    logPageProblem(logName, { page, kind: "preload-error", message: error.message, source: preloadPath });
+  });
+  contents.on("did-fail-load", (_event, errorCode, errorDescription, validatedURL, isMainFrame) => {
+    // -3 (ERR_ABORTED) is a load superseded by another one, not a failure.
+    if (!isMainFrame || errorCode === -3) return;
+    logPageProblem(logName, {
+      page,
+      kind: "load-failed",
+      message: `${errorCode} ${errorDescription}`,
+      source: validatedURL,
+    });
+  });
+  contents.on("render-process-gone", (_event, details) => {
+    logPageProblem(logName, {
+      page,
+      kind: "renderer-gone",
+      message: `reason=${details.reason} exitCode=${details.exitCode}`,
+    });
+  });
+}
 
 export function resolveToolTheme(): ToolTheme {
   const preference = settingsStore?.get().theme ?? "system";
@@ -69,7 +121,7 @@ export function initToolWindows(settings: SettingsStore): void {
       return pinned;
     }
     const handler = Object.prototype.hasOwnProperty.call(entry.handlers, method) ? entry.handlers[method] : null;
-    if (!handler) throw new Error(`未知操作：${method}`);
+    if (!handler) throw new Error(`${UNKNOWN_METHOD}${method}`);
     return handler(payload, entry.window);
   });
   ipcMain.on("tool:close", (event) => entryFor(event.sender)?.window.close());
@@ -123,6 +175,7 @@ export function createToolWindow(options: ToolWindowOptions, state: unknown): Br
     skipTaskbar: options.skipTaskbar ?? false,
     backgroundColor: options.transparent ? "#00000000" : theme === "dark" ? "#1b1c23" : "#f3f4f8",
     title: options.title,
+    focusable: !options.hidden,
     webPreferences: {
       preload: path.join(__dirname, "..", "preload", "tool.js"),
       contextIsolation: true,
@@ -136,12 +189,13 @@ export function createToolWindow(options: ToolWindowOptions, state: unknown): Br
   window.on("closed", () => entries.delete(id));
   window.webContents.on("will-navigate", (event) => event.preventDefault());
   window.webContents.setWindowOpenHandler(() => ({ action: "deny" }));
+  watchPageProblems(window, options.page, options.logName ?? "tools");
   window.webContents.on("did-finish-load", () => {
     if (window.isDestroyed()) return;
     window.webContents.send("tool:state", { theme: resolveToolTheme(), ...(entry.state as object) });
   });
   window.once("ready-to-show", () => {
-    if (!window.isDestroyed()) window.show();
+    if (!window.isDestroyed() && !options.hidden) window.show();
   });
   void window.loadFile(path.join(__dirname, "..", "renderer", "tools", `${options.page}.html`));
   return window;

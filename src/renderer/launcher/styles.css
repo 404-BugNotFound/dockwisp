@@ -296,7 +296,8 @@ body.window-drag-disabled .search-bar { cursor: default; }
    首页网格 / 结果列表：与搜索区同一表面，仅极细分隔线
    ============================================================ */
 .home {
-  flex: 0 0 auto;
+  /* 靠近屏幕底部时窗口高度被限制，首页网格随之缩短并滚动 */
+  flex: 0 1 auto;
   max-height: 512px;
   margin: 0;
   padding: 10px 16px 16px;

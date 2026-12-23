@@ -19,6 +19,9 @@ export interface SuperActionResult {
 
 export type SuperActionRunner = (action: SuperAction, context: { point: Electron.Point }) => Promise<SuperActionResult>;
 
+/** How the panel was summoned; decides the hint shown when nothing is selected. */
+export type SuperPanelTrigger = "hotkey" | "long-press";
+
 /**
  * The super panel: a small frameless list next to the cursor with actions for
  * the current selection (text, link or Explorer files). The selection is read
@@ -28,6 +31,7 @@ export type SuperActionRunner = (action: SuperAction, context: { point: Electron
 export class SuperPanelController {
   private readonly panel: SingleToolWindow;
   private model: SuperPanelModel | null = null;
+  private trigger: SuperPanelTrigger | null = null;
   private point: Electron.Point = { x: 0, y: 0 };
   private busy = false;
   private readonly blurBound = new WeakSet<BrowserWindow>();
@@ -52,6 +56,7 @@ export class SuperPanelController {
       resizable: false,
       alwaysOnTop: true,
       skipTaskbar: true,
+      logName: "superpanel",
       handlers: {
         run: (payload) => this.run(typeof payload === "string" ? payload : ""),
         hide: () => {
@@ -75,16 +80,21 @@ export class SuperPanelController {
     });
   }
 
-  /** Hotkey entry point: read the selection and show the panel at the cursor. */
-  async summon(): Promise<void> {
+  /**
+   * Hotkey or long right-press entry point: read the selection and show the
+   * panel at the cursor. Without a trigger the empty-selection hint does not
+   * mention either way of summoning.
+   */
+  async summon(trigger?: SuperPanelTrigger): Promise<void> {
     if (this.busy) {
       this.diagnostic("summon ignored: capture already in progress");
       return;
     }
     this.busy = true;
     try {
+      this.trigger = trigger ?? null;
       this.point = screen.getCursorScreenPoint();
-      this.diagnostic(`summon start cursor=${this.point.x},${this.point.y}`);
+      this.diagnostic(`summon start trigger=${this.trigger ?? "unknown"} cursor=${this.point.x},${this.point.y}`);
       const content = await captureSelection(this.helper, (stage) => this.diagnostic(stage)).catch((error) => {
         this.diagnostic(`selection failed: ${error instanceof Error ? error.message : String(error)}`);
         return null;
@@ -117,7 +127,7 @@ export class SuperPanelController {
     const y = Math.round(
       below + height <= area.y + area.height ? below : Math.max(area.y, this.point.y - height - 12),
     );
-    const state = { model: this.model };
+    const state = { model: this.model, trigger: this.trigger };
     const existing = this.panel.current;
     if (existing) sendToolState(existing, state);
     const window = existing ?? this.panel.open(state);

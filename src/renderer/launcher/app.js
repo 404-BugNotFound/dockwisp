@@ -154,13 +154,42 @@ try {
 } catch {
   // Long-task observation is best-effort.
 }
-let rendererProbeTick = performance.now();
+// A hidden launcher has its timers throttled (about 1 s, then once a minute)
+// and requestAnimationFrame paused, which looks like a stall but is not one.
+// Every visibility change bumps this counter, so no measurement may span a
+// hidden period. Keep the two helpers below in sync with core/search-performance.ts.
+const RENDERER_PROBE_INTERVAL_MS = 250;
+const RENDERER_STALL_MIN_MS = 200;
+let launcherVisibility = 0;
+
+function sampleRendererProbe(probe, now, visibility, hidden) {
+  const next = { at: now, visibility, hidden };
+  if (hidden || probe.hidden || probe.visibility !== visibility) return { probe: next, stallMs: null };
+  const delay = now - probe.at - RENDERER_PROBE_INTERVAL_MS;
+  return { probe: next, stallMs: delay > RENDERER_STALL_MIN_MS ? delay : null };
+}
+
+function shouldReportSearchTiming(timing, startVisibility, endVisibility, hidden) {
+  if (hidden || startVisibility !== endVisibility) return false;
+  return timing.ipcMs > 50 || timing.renderMs > 16 || timing.paintMs > 32 || timing.inputToPaintMs > 50;
+}
+
+const launcherHidden = () => document.visibilityState === "hidden";
+let rendererProbe = { at: performance.now(), visibility: launcherVisibility, hidden: launcherHidden() };
+document.addEventListener("visibilitychange", () => {
+  launcherVisibility += 1;
+  rendererProbe = { at: performance.now(), visibility: launcherVisibility, hidden: launcherHidden() };
+});
 setInterval(() => {
-  const now = performance.now();
-  const delay = now - rendererProbeTick - 250;
-  rendererProbeTick = now;
-  if (delay > 200) reportSearchDiagnostic("renderer-stall", { durationMs: delay });
-}, 250);
+  const sample = sampleRendererProbe(
+    rendererProbe,
+    performance.now(),
+    launcherVisibility,
+    launcherHidden(),
+  );
+  rendererProbe = sample.probe;
+  if (sample.stallMs !== null) reportSearchDiagnostic("renderer-stall", { durationMs: sample.stallMs });
+}, RENDERER_PROBE_INTERVAL_MS);
 
 function contextualPlainTextRow() {
   if (!plainTextPasteContext) return null;
@@ -593,6 +622,7 @@ async function runSearch(input, quiet = false) {
     ? { type: "files", data: fileTagPaths.slice() }
     : { type: "text", data: query.value });
   const token = ++searchToken;
+  const searchVisibility = launcherVisibility;
   if (latestInputTiming) latestInputTiming.token = token;
   // A fresh result set replaces the rows; any armed "end process" state is gone.
   resetArmedPortRow();
@@ -692,11 +722,14 @@ async function runSearch(input, quiet = false) {
       const inputToPaintMs = latestInputTiming && latestInputTiming.token === token
         ? performance.now() - latestInputTiming.at
         : 0;
-      if (ipcMs > 50 || renderMs > 16 || paintMs > 32 || inputToPaintMs > 50) reportSearchDiagnostic("search", {
-        inputToPaintMs,
-        ipcMs,
-        renderMs,
-        paintMs,
+      const timing = { inputToPaintMs, ipcMs, renderMs, paintMs };
+      if (shouldReportSearchTiming(
+        timing,
+        searchVisibility,
+        launcherVisibility,
+        document.visibilityState === "hidden",
+      )) reportSearchDiagnostic("search", {
+        ...timing,
         results: matches.length,
       });
       if (latestInputTiming && latestInputTiming.token === token) latestInputTiming = null;
@@ -1073,6 +1106,22 @@ function handleRemovedResult(result) {
   return true;
 }
 
+// Scroll only the result list, never the window: near the bottom of the screen
+// the window is cut to the room left and the list may be shorter than a row.
+// scrollIntoView would also scroll the overflow:hidden shell and push the
+// search bar out of view.
+function revealSelectedRow() {
+  const row = results.children[selected];
+  if (!row) return;
+  const list = results.getBoundingClientRect();
+  const rect = row.getBoundingClientRect();
+  if (rect.top < list.top) {
+    results.scrollTop -= list.top - rect.top;
+  } else if (rect.bottom > list.bottom) {
+    results.scrollTop += rect.bottom - list.bottom;
+  }
+}
+
 function selectBy(offset) {
   if (!matches.length) return;
   if (
@@ -1085,7 +1134,7 @@ function selectBy(offset) {
   }
   selected = (selected + offset + matches.length) % matches.length;
   syncSelection();
-  results.children[selected]?.scrollIntoView({ block: "nearest" });
+  revealSelectedRow();
   if (offset > 0 && selected >= matches.length - MAX_VISIBLE_ROWS) {
     void loadMoreFiles();
   }

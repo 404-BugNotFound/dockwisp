@@ -1,9 +1,15 @@
 "use strict";
 
 const HINT = "↑↓ 选择 · Enter 执行 · Esc 关闭";
+const EMPTY_HINTS = {
+  hotkey: "没有读取到选区。请先选中文字，或在资源管理器中选中文件，再按快捷键。",
+  "long-press": "没有读取到选区。请先在目标窗口选中文字，或在资源管理器中选中文件。",
+};
+const EMPTY_HINT_DEFAULT = "没有读取到选区。请先在目标窗口选中文字，或在资源管理器中选中文件，再呼出超级面板。";
 let actions = [];
 let selected = 0;
 let running = false;
+let trigger = null;
 
 function setStatus(text, bad) {
   const el = $("status");
@@ -17,7 +23,7 @@ function render() {
   if (actions.length === 0) {
     const empty = document.createElement("li");
     empty.className = "sp-empty";
-    empty.textContent = "没有读取到选中的文字或文件。先选中内容再按快捷键。";
+    empty.textContent = EMPTY_HINTS[trigger] || EMPTY_HINT_DEFAULT;
     list.appendChild(empty);
     return;
   }
@@ -89,6 +95,7 @@ tool.onState((state) => {
   applyTheme(state.theme);
   const model = state.model || null;
   actions = model && Array.isArray(model.actions) ? model.actions : [];
+  trigger = typeof state.trigger === "string" ? state.trigger : null;
   selected = 0;
   $("label").textContent = model ? model.label : "超级面板";
   $("preview").textContent = model ? model.preview : "";

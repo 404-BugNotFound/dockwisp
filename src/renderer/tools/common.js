@@ -1,7 +1,8 @@
 "use strict";
 
 /* Shared helpers for every tool page. Loaded before the page script. */
-const tool = window.tool;
+// `tool` is the preload's window.tool. Redeclaring it at the top level throws
+// "Identifier 'tool' has already been declared" and stops this whole file.
 const $ = (id) => document.getElementById(id);
 
 function applyTheme(theme) {

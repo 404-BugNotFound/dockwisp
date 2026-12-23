@@ -65,14 +65,27 @@ import {
 import { registerUpdater } from "./updater";
 import { diagLog } from "./diag-log";
 import { rendererSearchDiagnostic, SEARCH_VISIBLE_ROWS } from "../core/search-performance";
+import {
+  initialLauncherGeometry,
+  launcherAnimationFrame,
+  launcherGeometryAfterRebuild,
+  normalizeResizeRequest,
+  planLauncherMove,
+  planLauncherReset,
+  planLauncherResize,
+  planLauncherShow,
+  type LauncherGeometry,
+  type LauncherRect,
+} from "../core/launcher-geometry";
 import { HostsController } from "./hosts-controller";
 import { DiffController } from "./diff-controller";
 import { ToolsController } from "./tools-controller";
-import { SuperPanelController } from "./super-panel-controller";
+import { SuperPanelController, type SuperPanelTrigger } from "./super-panel-controller";
 import { rightLongPressThreshold } from "../core/super-panel";
 import { isProcessableImage } from "./file-actions";
 import { pathExistsSoon } from "./path-probe";
 import { broadcastToolTheme } from "./tool-windows";
+import { smokeToolPages } from "./tool-pages-smoke";
 import { isVideoFile, registerVideoMediaScheme, VideoEditorController } from "./video-editor-controller";
 import { verifyFfmpeg } from "./ffmpeg";
 import { ConvertController } from "./convert-controller";
@@ -126,10 +139,12 @@ import { shouldRecordUsage, UsageStore } from "./usage-store";
 import { rankSearchMatches } from "../core/search-ranking";
 import {
   createLauncherWindow,
-  defaultLauncherPosition,
+  cursorWorkArea,
   isOpaqueLauncher,
-  LAUNCHER_HEIGHT,
   LAUNCHER_WIDTH,
+  launcherWorkAreas,
+  SETTINGS_HEIGHT,
+  SETTINGS_WIDTH,
   showLauncher,
 } from "./windows";
 
@@ -213,9 +228,15 @@ let screenshot: ScreenshotController | null = null;
 // Assigned once the settings store exists; lets module-level helpers read the
 // live persisted launcher position without threading the store everywhere.
 let getLauncherPosition: () => { x: number; y: number } | undefined = () => undefined;
-// Programmatic moves (show, resize, reset) must not overwrite the user's saved
-// drag position. The value is a timestamp until which `moved` events are ignored.
-let suppressLauncherPositionSaveUntil = 0;
+// Bounds the main process last asked the launcher to take. Window geometry is
+// always derived from these, never from getBounds(): on scaled displays the
+// read-back size is rounded through physical pixels (720 can read as 723),
+// and feeding it back moved the launcher a pixel on every resize.
+let launcherGeometry: LauncherGeometry = initialLauncherGeometry(LAUNCHER_WIDTH);
+// Frame most recently applied, which differs from launcherGeometry.layout while
+// the hub open/close animation runs.
+let launcherAppliedBounds: LauncherRect = { ...launcherGeometry.layout };
+let launcherBoundsAnimation: NodeJS.Timeout | null = null;
 // Forces the launcher into the foreground through the native input helper;
 // assigned once the helper has started.
 let activateLauncher: () => void | Promise<unknown> = () => undefined;
@@ -224,7 +245,7 @@ let activateLauncher: () => void | Promise<unknown> = () => undefined;
 let captureForeground: () => void = () => undefined;
 let openClipboardHistory: () => void = () => undefined;
 // Reads the current selection and shows the super panel; assigned with the tool windows.
-let openSuperPanel: () => void = () => undefined;
+let openSuperPanel: (trigger: SuperPanelTrigger) => void = () => undefined;
 let applyRightLongPress: (settings: AppSettings) => void = () => undefined;
 let registeredSuperPanelHotkey = "";
 // Opens the QR code tool with text to encode; assigned with the tool windows.
@@ -235,12 +256,35 @@ let runBoundShortcut: (binding: ShortcutBinding) => void = () => undefined;
 // Hotkeys of shortcutBindings that failed to register (taken by another app).
 let failedBindingHotkeys: string[] = [];
 
+/** Stop the hub open/close animation, if one is running. */
+function stopLauncherAnimation(): void {
+  if (launcherBoundsAnimation) clearInterval(launcherBoundsAnimation);
+  launcherBoundsAnimation = null;
+}
+
+/** Apply bounds to the launcher; the size is always passed explicitly. */
+function applyLauncherBounds(bounds: LauncherRect): void {
+  if (!launcher || launcher.isDestroyed()) return;
+  launcher.setBounds(bounds);
+  launcherAppliedBounds = { ...bounds };
+}
+
 /** Show the launcher at its persisted position (or the default when unset). */
 function summonLauncher(openSettings = false): void {
   if (launcher) {
     captureForeground();
-    suppressLauncherPositionSaveUntil = Date.now() + 450;
-    showLauncher(launcher, openSettings, getLauncherPosition(), activateLauncher);
+    stopLauncherAnimation();
+    launcherGeometry = planLauncherShow({
+      state: launcherGeometry,
+      saved: getLauncherPosition(),
+      openSettings,
+      settingsSize: { width: SETTINGS_WIDTH, height: SETTINGS_HEIGHT },
+      compactWidth: LAUNCHER_WIDTH,
+      workAreas: launcherWorkAreas(),
+      cursorArea: cursorWorkArea(),
+    });
+    launcherAppliedBounds = { ...launcherGeometry.layout };
+    showLauncher(launcher, openSettings, launcherGeometry.layout, activateLauncher);
   }
 }
 
@@ -1597,7 +1641,7 @@ async function applyHotkeys(
   const superPanelHotkey = helperReady ? settings.superPanelHotkey : "";
   if (superPanelHotkey) {
     try {
-      if (globalShortcut.register(superPanelHotkey, () => openSuperPanel())) {
+      if (globalShortcut.register(superPanelHotkey, () => openSuperPanel("hotkey"))) {
         registeredSuperPanelHotkey = superPanelHotkey;
       }
     } catch {
@@ -1758,14 +1802,11 @@ void app.whenReady().then(async () => {
   };
   launcher = buildLauncher();
 
-  // Persist the launcher position when the user drags it. Debounced so a drag
-  // emits one write, and filtered so the off-screen reveal position (-20000)
-  // and no-op moves never reach settings.
+  // Only an explicit drag of the search bar (and "还原默认位置") changes the
+  // saved position. Showing, resizing, the hub and quitting never write it.
   const persistLauncherPosition = (): void => {
-    if (!launcher || launcher.isDestroyed()) return;
-    const [x, y] = launcher.getPosition();
-    // The reveal animation parks the window at -20000; never store that.
-    if (x < -10_000 || y < -10_000) return;
+    const { layout, compactOrigin } = launcherGeometry;
+    const { x, y } = layout.width === LAUNCHER_WIDTH ? layout : compactOrigin ?? layout;
     const current = settingsStore.get().launcherPosition;
     if (current && current.x === x && current.y === y) return;
     settingsStore.update({ launcherPosition: { x, y } });
@@ -1773,35 +1814,37 @@ void app.whenReady().then(async () => {
   let launcherDragState: {
     originX: number;
     originY: number;
-    width: number;
-    height: number;
     startX: number;
     startY: number;
   } | null = null;
-  let moveTimer: NodeJS.Timeout | null = null;
-  const schedulePositionSave = (): void => {
-    if (launcherDragState) return;
-    if (moveTimer) clearTimeout(moveTimer);
-    moveTimer = setTimeout(() => {
-      moveTimer = null;
-      // Ignore moves we initiated from show/resize/reset.
-      if (Date.now() < suppressLauncherPositionSaveUntil) return;
-      persistLauncherPosition();
-    }, 250);
+  // `moved` fires only when the user moved the window natively (the hub's title
+  // bar, or Windows shortcuts); programmatic setBounds does not emit it. Follow
+  // the new top-left so later resizes start there; the size stays logical.
+  const followNativeMove = (): void => {
+    if (!launcher || launcher.isDestroyed() || launcherDragState || launcherBoundsAnimation) return;
+    const [x, y] = launcher.getPosition();
+    if (x < -10_000 || y < -10_000) return;
+    // Our own setBounds may read back a pixel off on scaled displays.
+    const applied = launcherAppliedBounds;
+    if (Math.abs(x - applied.x) <= 2 && Math.abs(y - applied.y) <= 2) return;
+    launcherGeometry = planLauncherMove(
+      launcherGeometry,
+      { x, y },
+      LAUNCHER_WIDTH,
+      launcherWorkAreas(),
+      cursorWorkArea(),
+    );
+    launcherAppliedBounds = { ...launcherGeometry.layout };
   };
-  // `move` fires while dragging on Windows; `moved` fires once on platforms
-  // that only provide the settled event. Debouncing makes both work.
-  launcher.on("move", schedulePositionSave);
-  launcher.on("moved", schedulePositionSave);
   const onLauncherHide = (): void => {
     if (!launcherDragState) return;
     launcherDragState = null;
     persistLauncherPosition();
   };
+  launcher.on("moved", followNativeMove);
   launcher.on("hide", onLauncherHide);
   attachLauncherListeners = (window) => {
-    window.on("move", schedulePositionSave);
-    window.on("moved", schedulePositionSave);
+    window.on("moved", followNativeMove);
     window.on("hide", onLauncherHide);
   };
 
@@ -1814,32 +1857,35 @@ void app.whenReady().then(async () => {
     if (!settingsStore.get().windowDragEnabled) return;
     if (typeof x !== "number" || typeof y !== "number") return;
     if (!Number.isFinite(x) || !Number.isFinite(y)) return;
-    const { x: originX, y: originY, width, height } = launcher.getBounds();
+    stopLauncherAnimation();
     // Use the real cursor position (DIP) rather than relying on the renderer's
     // CSS-pixel coordinates; this stays correct across mixed-DPI monitors.
     const cursor = screen.getCursorScreenPoint();
     launcherDragState = {
-      originX,
-      originY,
-      width,
-      height,
+      originX: launcherGeometry.layout.x,
+      originY: launcherGeometry.layout.y,
       startX: cursor.x,
       startY: cursor.y,
     };
-    suppressLauncherPositionSaveUntil = 0;
   });
   ipcMain.on("launcher:drag-move", (event) => {
     if (!launcher || launcher.isDestroyed() || !launcherDragState) return;
     if (event.sender !== launcher.webContents) return;
     const cursor = screen.getCursorScreenPoint();
-    // On scaled Windows displays setPosition can gradually change a frameless
-    // window's size, so keep the drag-start dimensions explicit on every move.
-    launcher.setBounds({
-      x: Math.round(launcherDragState.originX + (cursor.x - launcherDragState.startX)),
-      y: Math.round(launcherDragState.originY + (cursor.y - launcherDragState.startY)),
-      width: launcherDragState.width,
-      height: launcherDragState.height,
-    });
+    // The size comes from the logical geometry, never from getBounds(), so a
+    // scaled display cannot grow the window while it is dragged. The compact
+    // bar re-fits its result list to the room below the new position.
+    launcherGeometry = planLauncherMove(
+      launcherGeometry,
+      {
+        x: launcherDragState.originX + (cursor.x - launcherDragState.startX),
+        y: launcherDragState.originY + (cursor.y - launcherDragState.startY),
+      },
+      LAUNCHER_WIDTH,
+      launcherWorkAreas(),
+      cursorWorkArea(),
+    );
+    applyLauncherBounds(launcherGeometry.layout);
   });
   ipcMain.on("launcher:drag-end", (event) => {
     if (!launcherDragState) return;
@@ -1901,7 +1947,12 @@ void app.whenReady().then(async () => {
       if (isOpaqueLauncher(current) === remote) return;
       diagLog("everything", `session remote=${remote}; rebuilding launcher`);
       const wasVisible = current.isVisible();
+      stopLauncherAnimation();
+      launcherDragState = null;
       launcher = buildLauncher(remote);
+      // The new window starts as a 64px compact bar with a fresh page.
+      launcherGeometry = launcherGeometryAfterRebuild(launcherGeometry, LAUNCHER_WIDTH);
+      launcherAppliedBounds = { ...launcherGeometry.layout };
       current.destroy();
       prepareLauncherWindow();
       if (wasVisible) summonLauncher();
@@ -2775,13 +2826,13 @@ void app.whenReady().then(async () => {
     },
     (message) => diagLog("superpanel", message),
   );
-  openSuperPanel = () => {
-    void superPanel.summon().catch((error: unknown) => {
+  openSuperPanel = (trigger) => {
+    void superPanel.summon(trigger).catch((error: unknown) => {
       diagLog("superpanel", `summon failed: ${error instanceof Error ? error.message : String(error)}`);
     });
   };
   // Long right-press: the native hook reports it only while the setting is on.
-  helper.on("rclick", () => openSuperPanel());
+  helper.on("rclick", () => openSuperPanel("long-press"));
   applyRightLongPress = (settings) => {
     if (!helperReady) return;
     void helper
@@ -3796,83 +3847,40 @@ void app.whenReady().then(async () => {
     },
   );
 
-  let compactBoundsBeforeHub: { x: number; y: number } | null = null;
-  let boundsAnimation: NodeJS.Timeout | null = null;
   ipcMain.on("launcher:resize", (_event, height: unknown, widthValue: unknown) => {
     if (!launcher || launcher.isDestroyed()) return;
-    const numeric = typeof height === "number" && Number.isFinite(height) ? height : 0;
-    const clamped = Math.round(Math.min(700, Math.max(64, numeric)));
-    const bounds = launcher.getBounds();
-    const width =
-      typeof widthValue === "number" && Number.isFinite(widthValue)
-        ? Math.round(Math.min(1_200, Math.max(LAUNCHER_WIDTH, widthValue)))
-        : LAUNCHER_WIDTH;
-    // Resizing can clamp Y; do not treat that as a user drag.
-    suppressLauncherPositionSaveUntil = Date.now() + 600;
-    const openingHub = width > bounds.width && bounds.width === LAUNCHER_WIDTH;
-    const closingHub = width === LAUNCHER_WIDTH && bounds.width > LAUNCHER_WIDTH;
-    if (openingHub) {
-      compactBoundsBeforeHub = { x: bounds.x, y: bounds.y };
-    }
-
-    // Keep the whole window inside the work area: the top is pinned near 18% of
-    // the display, so a tall window would otherwise overflow the bottom edge.
-    const { workArea } = screen.getDisplayMatching(bounds);
-    // Width changes (compact search bar <-> hub) grow/shrink from the center so
-    // the window does not appear to jump to the right. On close, return to the
-    // exact compact position saved before the hub opened.
-    const centerX = bounds.x + bounds.width / 2;
-    let desiredX =
-      width === bounds.width ? bounds.x : Math.round(centerX - width / 2);
-    let desiredY = bounds.y;
-    if (closingHub && compactBoundsBeforeHub) {
-      desiredX = compactBoundsBeforeHub.x;
-      desiredY = compactBoundsBeforeHub.y;
-      // Keep the saved compact position until the shrink animation completes;
-      // runSearch may issue a second resize while it is still running.
-    }
-    const x = Math.max(
-      workArea.x,
-      Math.min(desiredX, workArea.x + workArea.width - width),
+    const request = normalizeResizeRequest(height, widthValue, LAUNCHER_WIDTH);
+    const { animate, ...next } = planLauncherResize(
+      launcherGeometry,
+      request,
+      LAUNCHER_WIDTH,
+      launcherWorkAreas(),
+      cursorWorkArea(),
     );
-    const y = Math.max(workArea.y, Math.min(desiredY, workArea.y + workArea.height - clamped));
-    const target = { x, y, width, height: clamped };
-
+    launcherGeometry = next;
+    const target = next.layout;
     // Opening/closing the hub changes both width and height. Animate that one
     // transition so the compact search bar and the wide hub feel connected;
-    // normal result-height changes stay immediate.
-    if (boundsAnimation) {
-      clearInterval(boundsAnimation);
-      boundsAnimation = null;
+    // normal result-height changes stay immediate. A resize that arrives while
+    // the animation runs (closing the hub re-runs the search) retargets it.
+    const retarget = launcherBoundsAnimation !== null;
+    stopLauncherAnimation();
+    if (!animate && !retarget) {
+      applyLauncherBounds(target);
+      return;
     }
-    if (bounds.width !== width) {
-      const start = { ...bounds };
-      const started = Date.now();
-      const duration = 190;
-      suppressLauncherPositionSaveUntil = Date.now() + duration + 450;
-      boundsAnimation = setInterval(() => {
-        if (!launcher || launcher.isDestroyed()) {
-          if (boundsAnimation) clearInterval(boundsAnimation);
-          boundsAnimation = null;
-          return;
-        }
-        const progress = Math.min(1, (Date.now() - started) / duration);
-        const eased = 1 - Math.pow(1 - progress, 3);
-        launcher.setBounds({
-          x: Math.round(start.x + (target.x - start.x) * eased),
-          y: Math.round(start.y + (target.y - start.y) * eased),
-          width: Math.round(start.width + (target.width - start.width) * eased),
-          height: Math.round(start.height + (target.height - start.height) * eased),
-        });
-        if (progress >= 1) {
-          if (boundsAnimation) clearInterval(boundsAnimation);
-          boundsAnimation = null;
-          if (target.width === LAUNCHER_WIDTH) compactBoundsBeforeHub = null;
-        }
-      }, 16);
-    } else {
-      launcher.setBounds(target);
-    }
+    const start = { ...launcherAppliedBounds };
+    const started = Date.now();
+    const duration = 190;
+    launcherBoundsAnimation = setInterval(() => {
+      if (!launcher || launcher.isDestroyed()) {
+        stopLauncherAnimation();
+        return;
+      }
+      const progress = Math.min(1, (Date.now() - started) / duration);
+      applyLauncherBounds(launcherAnimationFrame(start, target, progress));
+      if (progress >= 1) stopLauncherAnimation();
+    }, 16);
   });
 
   ipcMain.handle("launcher:add-paths", async (_event, rawPaths: unknown) => {
@@ -4009,10 +4017,14 @@ void app.whenReady().then(async () => {
   ipcMain.handle("launcher:reset-position", () => {
     settingsStore.update({ launcherPosition: null });
     if (launcher && !launcher.isDestroyed()) {
-      const [width, height] = launcher.getSize();
-      const { x, y } = defaultLauncherPosition(width, height);
-      suppressLauncherPositionSaveUntil = Date.now() + 450;
-      launcher.setPosition(x, y, false);
+      stopLauncherAnimation();
+      launcherGeometry = planLauncherReset(
+        launcherGeometry,
+        LAUNCHER_WIDTH,
+        launcherWorkAreas(),
+        cursorWorkArea(),
+      );
+      applyLauncherBounds(launcherGeometry.layout);
     }
     return { ok: true };
   });
@@ -4250,6 +4262,8 @@ void app.whenReady().then(async () => {
       "({ query: Boolean(document.querySelector('#query')), settings: Boolean(document.querySelector('#settings')) })",
       true,
     );
+    const toolPages = await smokeToolPages();
+    const failedPages = toolPages.filter((page) => page.errors.length > 0);
     console.log(
       `DOCKWISP_SMOKE:${JSON.stringify({
         applications: applications.length,
@@ -4257,10 +4271,16 @@ void app.whenReady().then(async () => {
         commands: commands.length,
         renderer,
         helper: helperReady,
+        toolPages,
       })}`,
     );
     helper.stop();
     quitting = true;
+    if (failedPages.length > 0) {
+      console.error(`DOCKWISP_SMOKE: tool pages failed: ${failedPages.map((page) => page.page).join(", ")}`);
+      app.exit(1);
+      return;
+    }
     app.quit();
     return;
   }
@@ -4274,11 +4294,7 @@ void app.whenReady().then(async () => {
   app.on("activate", () => summonLauncher());
   app.on("before-quit", () => {
     quitting = true;
-    if (boundsAnimation) {
-      clearInterval(boundsAnimation);
-      boundsAnimation = null;
-    }
-    if (Date.now() >= suppressLauncherPositionSaveUntil) persistLauncherPosition();
+    stopLauncherAnimation();
     usage.flush();
     videoEditor.preserveRecordingOnQuit();
     helper.stop();
