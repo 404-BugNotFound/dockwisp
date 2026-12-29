@@ -1836,6 +1836,7 @@ let customItems = [];
 
 function showHubPage(page = "settings") {
   const next = SETTINGS_PAGE_ALIASES[page] || "general";
+  api.setSettingsKeepOpen?.(next === "content");
   hubPage = next;
   for (const button of document.querySelectorAll(".nav-item[data-page]")) {
     const active = button.dataset.page === next;
@@ -2488,6 +2489,7 @@ function reportCustomItemResult(result, itemLabel) {
 }
 
 async function openSettings(page = "settings") {
+  api.setSettingsKeepOpen?.((SETTINGS_PAGE_ALIASES[page] || "general") === "content");
   closeContextMenu();
   clearFilePoll();
   clearFileTags();
@@ -2559,6 +2561,7 @@ async function openSettings(page = "settings") {
 }
 
 function closeSettings() {
+  api.setSettingsKeepOpen?.(false);
   settingsPanel.hidden = true;
   launcher.hidden = false;
   lastResizeHeight = 0;

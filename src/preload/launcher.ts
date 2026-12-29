@@ -6,6 +6,8 @@ contextBridge.exposeInMainWorld("dockwisp", {
   execute: (id: string) => ipcRenderer.invoke("launcher:execute", id),
   copyPlainText: (text: string) => ipcRenderer.invoke("launcher:copy-plain-text", text),
   hide: () => ipcRenderer.send("launcher:hide"),
+  setSettingsKeepOpen: (keepOpen: boolean) =>
+    ipcRenderer.send("launcher:set-settings-keep-open", keepOpen),
   getSettings: () => ipcRenderer.invoke("settings:get"),
   updateSettings: (settings: unknown) => ipcRenderer.invoke("settings:update", settings),
   addPluginDirectory: () => ipcRenderer.invoke("launcher:add-plugin-directory"),

@@ -1769,6 +1769,8 @@ void app.whenReady().then(async () => {
   });
 
   let launcherDialogDepth = 0;
+  // The 本地内容 page stays open while the user drags files in from Explorer.
+  let launcherSettingsKeepOpen = false;
   // Native dialogs parented to the launcher blur it; keep it open meanwhile.
   const withLauncherDialog = async <T>(show: () => Promise<T>): Promise<T> => {
     launcherDialogDepth += 1;
@@ -1787,7 +1789,7 @@ void app.whenReady().then(async () => {
   // for a Remote Desktop switch gets the same wiring.
   let attachLauncherListeners: (window: BrowserWindow) => void = () => undefined;
   const buildLauncher = (opaque?: boolean): BrowserWindow => {
-    const window = createLauncherWindow(() => launcherDialogDepth > 0, {
+    const window = createLauncherWindow(() => launcherDialogDepth > 0 || launcherSettingsKeepOpen, {
       // Remote sessions get an opaque launcher; match its background to the theme.
       opaque,
       opaqueBackground: launcherBackground(),
@@ -1894,6 +1896,11 @@ void app.whenReady().then(async () => {
     launcherDragState = null;
     persistLauncherPosition();
   });
+  ipcMain.on("launcher:set-settings-keep-open", (event, keepOpen: unknown) => {
+    if (!launcher || launcher.isDestroyed() || event.sender !== launcher.webContents) return;
+    if (typeof keepOpen !== "boolean") return;
+    launcherSettingsKeepOpen = keepOpen;
+  });
 
   const helper = new MouseHelper(
     MouseHelper.resolveExecutable(app.isPackaged, process.resourcesPath),
@@ -1951,8 +1958,9 @@ void app.whenReady().then(async () => {
       const wasVisible = current.isVisible();
       stopLauncherAnimation();
       launcherDragState = null;
+      // The new window starts as a 64px compact bar with a fresh search page.
+      launcherSettingsKeepOpen = false;
       launcher = buildLauncher(remote);
-      // The new window starts as a 64px compact bar with a fresh page.
       launcherGeometry = launcherGeometryAfterRebuild(launcherGeometry, LAUNCHER_WIDTH);
       launcherAppliedBounds = { ...launcherGeometry.layout };
       current.destroy();
@@ -1969,7 +1977,13 @@ void app.whenReady().then(async () => {
   // hide it on any left/right click outside its bounds.
   helper.on("click", (rawPoint: { x: number; y: number }) => {
     if (!launcher || launcher.isDestroyed() || !launcher.isVisible()) return;
-    if (launcherDialogDepth > 0 || launcher.webContents.isDevToolsOpened()) return;
+    if (
+      launcherDialogDepth > 0 ||
+      launcherSettingsKeepOpen ||
+      launcher.webContents.isDevToolsOpened()
+    ) {
+      return;
+    }
     const bounds = launcher.getBounds();
     // Still parked off-screen during the reveal; not really shown yet.
     if (bounds.x < -10_000 || bounds.y < -10_000) return;
