@@ -16,9 +16,15 @@ interface TranslationResult {
   provider: string;
 }
 
+interface OcrLayoutItem {
+  text: string;
+  box: { x: number; y: number; width: number; height: number };
+}
+
 interface OcrLayoutLine {
   text: string;
   box: { x: number; y: number; width: number; height: number };
+  items?: OcrLayoutItem[];
 }
 
 interface OcrLayoutResult {

@@ -36,9 +36,15 @@ interface OcrWorkerWarmupRequest {
 
 type OcrWorkerRequest = OcrWorkerRecognizeRequest | OcrWorkerWarmupRequest;
 
+export interface OcrItem {
+  text: string;
+  box: { x: number; y: number; width: number; height: number };
+}
+
 export interface OcrLine {
   text: string;
   box: { x: number; y: number; width: number; height: number };
+  items?: OcrItem[];
 }
 
 export interface OcrLayoutResult {
@@ -279,6 +285,10 @@ class PaddleOcrClient {
             // cleanup on it as a single line.
             text: normalizeOcrText(line.text),
             box: line.box,
+            items: (line.items ?? []).map((item) => ({
+              text: normalizeOcrText(item.text),
+              box: item.box,
+            })),
           }))
         : [];
       pending.resolve({ text, lines });

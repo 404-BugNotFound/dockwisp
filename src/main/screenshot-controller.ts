@@ -807,16 +807,21 @@ export class ScreenshotController {
         const result = await recognizeImageLayout(temporary);
         timing.mark("ocr");
         timing.write(`ocr-layout ${size.width}x${size.height} lines=${result.lines.length}`);
+        const scaleBox = (box: { x: number; y: number; width: number; height: number }) => ({
+          x: box.x * scaleX,
+          y: box.y * scaleY,
+          width: box.width * scaleX,
+          height: box.height * scaleY,
+        });
         return {
           text: result.text,
           lines: result.lines.map((line) => ({
             text: line.text,
-            box: {
-              x: line.box.x * scaleX,
-              y: line.box.y * scaleY,
-              width: line.box.width * scaleX,
-              height: line.box.height * scaleY,
-            },
+            box: scaleBox(line.box),
+            items: (line.items ?? []).map((item) => ({
+              text: item.text,
+              box: scaleBox(item.box),
+            })),
           })),
         };
       } finally {

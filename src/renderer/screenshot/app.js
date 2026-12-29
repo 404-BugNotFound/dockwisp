@@ -102,6 +102,13 @@ const panelFoot = document.getElementById("panelFoot");
 const octx = anno.getContext("2d");
 const sctx = shot.getContext("2d", { alpha: false, willReadFrequently: true });
 const tctx = trans.getContext("2d");
+// 原位翻译的纯像素/排版工具与离屏测量画布。
+const TL = window.DockwispTransLayout;
+const measureCanvas = document.createElement("canvas");
+const measureCtx = measureCanvas.getContext("2d", { willReadFrequently: true });
+const coverageCache = new Map();
+const FONT_CJK = '"Microsoft YaHei UI","Microsoft YaHei","Segoe UI",sans-serif';
+const FONT_LATIN = '"Segoe UI","Microsoft YaHei UI","Microsoft YaHei",sans-serif';
 
 /* ------------------------------ 配置 ------------------------------ */
 
@@ -1938,11 +1945,13 @@ function setTransTarget(code) {
   panelTargetSelect.value = transTargetLang;
 }
 
-/* 把段落翻译成当前目标语言并画到原位；paragraphs 缓存到译文层，切换语言时复用。 */
+/* 把段落翻译成当前目标语言并画到原位；paragraphs 缓存到译文层，切换语言时复用。
+ * 返回 "ok" / "retry"（请求期间目标语言变了，调用方用新语言重试）/ "stale"。 */
 async function translateParagraphsInPlace(paragraphs, version) {
   const target = transTargetLang;
   const res = await api.translateBatch(paragraphs.map((p) => p.text), target);
-  if (version !== selectionVersion || target !== transTargetLang) return;
+  if (version !== selectionVersion) return "stale";
+  if (target !== transTargetLang) return "retry";
   const translations = (res && res.translations) || [];
   const skipped = (res && res.skipped) || [];
   if (paragraphs.length > 0 && paragraphs.every((_, i) => skipped[i])) {
@@ -1960,9 +1969,12 @@ async function translateParagraphsInPlace(paragraphs, version) {
   transToggle.hidden = false;
   setTransView(true);
   render();
+  return "ok";
 }
 
-/* 原位翻译胶囊里切换目标语言：沿用已识别的段落，只重新翻译。 */
+/* 原位翻译胶囊里切换目标语言：沿用已识别的段落，只重新翻译。
+ * 翻译途中再次切换语言时丢弃旧请求结果并用最新语言重试，不会丢结果。 */
+let pendingRetranslate = false;
 async function retranslateInPlace() {
   if (!transLayer || !transLayer.sourceParagraphs || translating) return;
   const paragraphs = transLayer.sourceParagraphs;
@@ -1970,10 +1982,18 @@ async function retranslateInPlace() {
   translating = true;
   busy = true;
   transTargetSelect.disabled = true;
+  panelTargetSelect.disabled = true;
   setBtnBusy("translate", true);
   showTransLoading(true);
+  let status = "ok";
   try {
-    await translateParagraphsInPlace(paragraphs, version);
+    let attempts = 0;
+    do {
+      if (version !== selectionVersion) break;
+      status = await translateParagraphsInPlace(paragraphs, version);
+      attempts++;
+    } while (status === "retry" && attempts < 8);
+    if (status === "retry" && version === selectionVersion) pendingRetranslate = true;
   } catch (err) {
     if (version !== selectionVersion) return;
     showToast("翻译失败：" + messageOf(err));
@@ -1981,9 +2001,14 @@ async function retranslateInPlace() {
     translating = false;
     busy = false;
     transTargetSelect.disabled = false;
+    panelTargetSelect.disabled = false;
     setBtnBusy("translate", false);
     showTransLoading(false);
     syncToolbar();
+    if (pendingRetranslate) {
+      pendingRetranslate = false;
+      void retranslateInPlace();
+    }
   }
 }
 
@@ -2030,6 +2055,8 @@ async function toggleTranslate() {
 
   translating = true;
   busy = true;
+  transTargetSelect.disabled = true;
+  panelTargetSelect.disabled = true;
   setBtnBusy("translate", true);
   showTransLoading(true);
   try {
@@ -2041,16 +2068,31 @@ async function toggleTranslate() {
       return;
     }
     const paragraphs = mergeLines(lines);
-    await translateParagraphsInPlace(paragraphs, version);
+    // 初始翻译途中切换目标语言时，translateParagraphsInPlace 返回 "retry"，
+    // 用最新目标语言重新请求，保证最终译文层是用户最后选择的语言。
+    let status = "ok";
+    let attempts = 0;
+    do {
+      if (version !== selectionVersion) break;
+      status = await translateParagraphsInPlace(paragraphs, version);
+      attempts++;
+    } while (status === "retry" && attempts < 8);
+    if (status === "retry" && version === selectionVersion) pendingRetranslate = true;
   } catch (err) {
     if (version !== selectionVersion) return;
     showToast("翻译失败：" + messageOf(err));
   } finally {
     translating = false;
     busy = false;
+    transTargetSelect.disabled = false;
+    panelTargetSelect.disabled = false;
     setBtnBusy("translate", false);
     showTransLoading(false);
     syncToolbar();
+    if (pendingRetranslate) {
+      pendingRetranslate = false;
+      void retranslateInPlace();
+    }
   }
 }
 
@@ -2073,109 +2115,84 @@ function showTransLoading(on) {
   transLoading.style.top = `${cy}px`;
 }
 
-/* 相邻行合并成段落。box 为选区图片像素坐标，这里转成原图坐标。
- * 同一段的判断只看版面本身：同类文字、左边缘对齐、行高相近、行距一致。
- * 不再看上一行是否“写满”，也不用固定的行间空隙阈值：
- * 这两条在框选范围差几像素时会落在临界值两侧，导致同一屏每次合并结果不同。 */
-function mergeLines(lines) {
-  const sx = selection.x;
-  const sy = selection.y;
-  const items = splitMixedLines(lines)
-    .map((l) => ({
-      text: String(l.text).trim(),
-      x: l.box.x + sx,
-      y: l.box.y + sy,
-      w: l.box.width,
-      h: l.box.height,
-      // 片段的文字类别（"cjk" / "latin"），混排时只合并同类片段。
-      kind: l.kind,
-      // 片段是否从原行开头开始 / 一直到原行末尾（混排切出来的中间片段两者都不是）。
-      lineStart: l.lineStart !== false,
-      lineEnd: l.lineEnd !== false,
-    }))
-    .sort((a, b) => a.y - b.y || a.x - b.x);
+/* --------------------------- 原位翻译：像素分析 / 排版 --------------------------- */
 
-  // 整张截图的典型行距：每行到它正下方最近一行（同类、左边缘对齐、字号相近）的距离取中位数。
-  // 段内行距都接近它，段落之间的空行明显更大；它不受单行行框高度误差的影响。
-  const pitches = [];
-  for (const a of items) {
-    let nearest = Infinity;
-    for (const b of items) {
-      const d = b.y - a.y;
-      const lh = (a.h + b.h) / 2;
-      if (d < lh * 0.5 || b.kind !== a.kind || Math.abs(b.x - a.x) >= lh) continue;
-      if (Math.abs(b.h - a.h) > Math.max(a.h, b.h) * 0.45) continue;
-      nearest = Math.min(nearest, d);
-    }
-    if (Number.isFinite(nearest)) pitches.push(nearest);
-  }
-  pitches.sort((p, q) => p - q);
-  const typicalPitch = pitches.length >= 2 ? pitches[Math.floor(pitches.length / 2)] : 0;
+function transFontFamily(text) {
+  return TL.CJK_RE.test(String(text || "")) ? FONT_CJK : FONT_LATIN;
+}
 
-  const paras = [];
-  const used = new Array(items.length).fill(false);
+function fontSpec(weight, px, family) {
+  return `${weight || 400} ${px}px ${family}`;
+}
 
-  for (let i = 0; i < items.length; i++) {
-    if (used[i]) continue;
-    const it = items[i];
-    used[i] = true;
-    const cur = startPara(it);
+function measureTextWidth(text, px, weight, family) {
+  measureCtx.font = fontSpec(weight, px, family);
+  return measureCtx.measureText(text).width;
+}
 
-    // 为当前段落不断寻找“同栏且紧接在下方”的行。
-    let searching = true;
-    while (searching) {
-      searching = false;
-      const prev = cur.lines[cur.lines.length - 1];
-      let bestIdx = -1;
-      let bestPitch = Infinity;
-      for (let j = 0; j < items.length; j++) {
-        if (used[j]) continue;
-        const cand = items[j];
-        const pitch = cand.y - prev.y; // 行距：上一行顶到这一行顶
-        const lineH = (prev.h + cand.h) / 2;
-        if (pitch < lineH * 0.5) continue; // 只找下方的行（同一行的其他片段跳过）
-        if (cand.kind !== prev.kind) continue; // 中英片段各自成段
-        if (!prev.lineEnd || !cand.lineStart) continue; // 只在行尾→行首处续写
-        if (Math.abs(cand.x - cur.x) >= lineH) continue; // 左边缘对齐（同一栏）
-        // 字号相近：只拦住明显不同的字号。正文行框高度会随字母上下伸出部分
-        // （g、y、引号）浮动三成以上，卡得太紧会把同一段拆开；标题和正文主要靠行距区分。
-        const paraH = cur.lines.reduce((s, l) => s + l.h, 0) / cur.lines.length;
-        if (Math.abs(cand.h - paraH) > Math.max(cand.h, paraH) * 0.45) continue;
-        // 行距一致：和整张图的典型行距相差不超过 30%；段落之间的空行会大得多。
-        // 只有一两行、算不出典型行距时，退回到“不超过 1.9 倍行高”。
-        const limit = typicalPitch > 0 ? typicalPitch * 1.3 : lineH * 1.9;
-        if (pitch > limit) continue;
-        if (pitch < bestPitch) {
-          bestPitch = pitch;
-          bestIdx = j;
-        }
-      }
-      if (bestIdx >= 0) {
-        const cand = items[bestIdx];
-        used[bestIdx] = true;
-        cur.lines.push(cand);
-        cur.x = Math.min(cur.x, cand.x);
-        cur.y = Math.min(cur.y, cand.y);
-        cur.right = Math.max(cur.right, cand.x + cand.w);
-        cur.bottom = Math.max(cur.bottom, cand.y + cand.h);
-        searching = true;
-      }
-    }
-    paras.push(finishPara(cur));
-  }
-  // 段落按阅读顺序返回。
-  paras.sort((a, b) => a.box.y - b.box.y || a.box.x - b.box.x);
-  return paras;
+function measureInk(text, px, weight, family) {
+  measureCtx.font = fontSpec(weight, px, family);
+  const m = measureCtx.measureText(text);
+  return {
+    width: m.width,
+    ascent: m.actualBoundingBoxAscent || 0,
+    descent: m.actualBoundingBoxDescent || 0,
+  };
+}
+
+/* 用同一字体把原文渲染到离屏画布，比较墨迹覆盖率判断粗体。 */
+function referenceCoverage(text, px, weight, family) {
+  const key = `${weight}|${px}|${family}|${text}`;
+  const cached = coverageCache.get(key);
+  if (cached !== undefined) return cached;
+  const m = measureInk(text, px, weight, family);
+  const w = Math.ceil(m.width) + 8;
+  const h = Math.ceil(px * 2) + 8;
+  if (w < 4 || h < 4 || w > 2000) return 0;
+  measureCanvas.width = w;
+  measureCanvas.height = h;
+  measureCtx.font = fontSpec(weight, px, family);
+  measureCtx.textBaseline = "alphabetic";
+  measureCtx.fillStyle = "#000";
+  const baseY = Math.ceil(px * 1.4) + 4;
+  measureCtx.fillText(text, 4, baseY);
+  const data = measureCtx.getImageData(0, 0, w, h).data;
+  const cov = TL.coverageOfAlpha(data, w, h);
+  if (coverageCache.size > 400) coverageCache.clear();
+  coverageCache.set(key, cov);
+  return cov;
+}
+
+function detectWeight(analysis, sourceText, fontPx, family) {
+  if (!analysis) return 400;
+  const reg = referenceCoverage(sourceText, fontPx, 400, family);
+  const bold = referenceCoverage(sourceText, fontPx, 700, family);
+  if (!reg || !bold || bold <= reg) return analysis.strokeRatio >= 0.17 ? 700 : 400;
+  const obs = analysis.coverageStrong;
+  const gain = obs - reg;
+  // Regular glyphs can overshoot the reference coverage slightly (different
+  // rasterizer); only call it bold when the extra ink is substantial and
+  // clearly on the bold side of the midpoint.
+  return gain >= 0.08 && gain >= (bold - reg) * 0.6 ? 700 : 400;
+}
+
+function medianNumber(list) {
+  if (!list || list.length === 0) return 0;
+  const sorted = list.slice().sort((a, b) => a - b);
+  const mid = sorted.length >> 1;
+  return sorted.length % 2 ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) / 2;
+}
+
+function avgInkH(lines) {
+  if (!lines || lines.length === 0) return 14;
+  return lines.reduce((s, l) => s + l.inkBox.h, 0) / lines.length;
 }
 
 // 判断字符是否 CJK（含中日韩及常见全角标点）。
-const CJK_RE =
-  /[\u3000-\u303f\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\uff00-\uffef\uac00-\ud7a3]/;
-function isCjkChar(ch) {
-  return !!ch && CJK_RE.test(ch);
-}
-// 全角标点（。，：、（）等），用来判断“中文标点后面紧跟英文”的情况。
 const CJK_PUNCT_RE = /[\u3000-\u303f\uff00-\uffef]/;
+function isCjkChar(ch) {
+  return !!ch && TL.CJK_RE.test(ch);
+}
 
 /* 给一行里的每个字符标上类别：中日韩文字与全角标点为 "cjk"，字母为 "latin"。
  * 其余字符（数字、— – - · " " ( ) 空格、半角标点等）中英文都会用，本身不定类别：
@@ -2201,116 +2218,21 @@ function classifyChars(chars) {
   return resolved;
 }
 
-/* 在原图上找混排切分点附近真正的空白列，让覆盖范围贴着文字边界。
- * box 是原图坐标的行框；estX 是按字宽估算的切分点。
- * 在估算点左右一个多字宽的范围里，找“整列几乎都是背景色”的连续区间，
- * 取离估算点最近那段的中点；找不到空白（文字紧挨着）就仍用估算值。 */
-function snapSplitX(box, estX) {
-  const range = Math.max(4, box.height * 1.2);
-  const x0 = clamp(Math.floor(estX - range), Math.ceil(box.x), natW - 1);
-  const x1 = clamp(Math.ceil(estX + range), x0 + 1, Math.min(natW, Math.floor(box.x + box.width)));
-  const y0 = clamp(Math.round(box.y), 0, natH - 1);
-  const h = clamp(Math.round(box.height), 1, natH - y0);
-  const w = x1 - x0;
-  if (w < 2) return estX;
-  let data;
-  try {
-    data = sctx.getImageData(x0, y0, w, h).data;
-  } catch {
-    return estX;
-  }
-  const { bg } = sampleBoxColors(sctx, { x: Math.round(box.x), y: y0, width: Math.round(box.width), height: h });
-  const blank = new Array(w).fill(false);
-  for (let cx = 0; cx < w; cx++) {
-    let same = 0;
-    for (let cy = 0; cy < h; cy++) {
-      const idx = (cy * w + cx) * 4;
-      if (colorDist([data[idx], data[idx + 1], data[idx + 2]], bg) < 60) same++;
-    }
-    blank[cx] = same >= h * 0.95;
-  }
-  let best = estX;
-  let bestDist = Infinity;
-  for (let cx = 0; cx < w; ) {
-    if (!blank[cx]) {
-      cx++;
+/* 整行回退排版时拼接各片段译文：CJK-CJK 直接接，其余补一个空格。 */
+function joinTranslatedSegments(parts) {
+  let out = "";
+  for (const raw of parts) {
+    const part = String(raw || "").trim();
+    if (!part) continue;
+    if (!out) {
+      out = part;
       continue;
     }
-    let end = cx;
-    while (end + 1 < w && blank[end + 1]) end++;
-    const mid = x0 + (cx + end + 1) / 2;
-    const dist = Math.abs(mid - estX);
-    if (dist < bestDist) {
-      bestDist = dist;
-      best = mid;
-    }
-    cx = end + 1;
+    const a = out.slice(-1);
+    const b = part.slice(0, 1);
+    if (isCjkChar(a) && isCjkChar(b)) out += part;
+    else out += " " + part;
   }
-  return best;
-}
-
-/* 把中英混排的一行按文字类别切成片段，每段带自己的行框。
- * 例如「设置 Settings 已保存」切成「设置」「Settings」「已保存」，
- * 这样只有英文片段会被翻译和覆盖，中文原样保留。
- * 切分点先按字宽比例估算，再在原图上对齐到附近的空白列（粗体、等宽字体的字宽和估算不同）。 */
-function splitMixedLines(lines) {
-  const out = [];
-  octx.save();
-  for (const l of lines) {
-    if (!l || !l.box) continue;
-    const text = String(l.text || "");
-    if (text.trim() === "") continue;
-    const chars = Array.from(text);
-    const kinds = classifyChars(chars);
-    const firstKind = kinds[0];
-    if (kinds.every((k) => k === firstKind)) {
-      out.push({ text, box: l.box, kind: firstKind, lineStart: true, lineEnd: true });
-      continue;
-    }
-    octx.font = `${Math.max(8, l.box.height * 0.8)}px "Segoe UI","Microsoft YaHei",sans-serif`;
-    const widths = chars.map((ch) => octx.measureText(ch).width || 1);
-    const total = widths.reduce((s, w) => s + w, 0) || 1;
-    const xAt = (i) => l.box.x + (widths.slice(0, i).reduce((s, w) => s + w, 0) / total) * l.box.width;
-    // 原图坐标的行框，用来在底图上找空白列。
-    const imgBox = { x: l.box.x + selection.x, y: l.box.y + selection.y, width: l.box.width, height: l.box.height };
-
-    // 先切出 [start, end) 字符区间，再把相邻片段之间的边界对齐到原图空白处。
-    const runs = [];
-    for (let start = 0, i = 1; i <= chars.length; i++) {
-      if (i < chars.length && kinds[i] === kinds[start]) continue;
-      runs.push({ start, end: i, kind: kinds[start] });
-      start = i;
-    }
-    const edges = [l.box.x];
-    for (let r = 1; r < runs.length; r++) {
-      // 边界取两段文字之间（去掉空白后）的中点，再找最近的空白列。
-      const prev = runs[r - 1];
-      const next = runs[r];
-      const prevText = chars.slice(prev.start, prev.end).join("");
-      const nextText = chars.slice(next.start, next.end).join("");
-      const prevEnd = xAt(prev.end - (prevText.length - prevText.trimEnd().length));
-      const nextStart = xAt(next.start + (nextText.length - nextText.trimStart().length));
-      const est = (prevEnd + nextStart) / 2;
-      edges.push(snapSplitX(imgBox, est + selection.x) - selection.x);
-    }
-    edges.push(l.box.x + l.box.width);
-
-    runs.forEach((run, r) => {
-      const piece = chars.slice(run.start, run.end).join("");
-      if (piece.trim() === "") return;
-      // 片段框各外扩 1px，但不超出原行框。
-      const x0 = Math.max(l.box.x, edges[r] - 1);
-      const x1 = Math.min(l.box.x + l.box.width, edges[r + 1] + 1);
-      out.push({
-        text: piece.trim(),
-        box: { x: x0, y: l.box.y, width: Math.max(1, x1 - x0), height: l.box.height },
-        kind: run.kind,
-        lineStart: run.start === 0,
-        lineEnd: run.end === chars.length,
-      });
-    });
-  }
-  octx.restore();
   return out;
 }
 
@@ -2325,41 +2247,1581 @@ function joinLineText(prevText, nextText) {
   return prevText + " " + nextText;
 }
 
+/** 读取底图 box 区域像素并做墨迹/背景分析（返回坐标基准 + 分析结果）。 */
+function analyzeImageBox(box, otherBoxes) {
+  const bx0 = Math.floor(box.x);
+  const by0 = Math.floor(box.y);
+  const bx1 = Math.ceil(box.x + box.width);
+  const by1 = Math.ceil(box.y + box.height);
+  let x0 = clamp(bx0 - 1, 0, natW - 1);
+  let y0 = clamp(by0 - 1, 0, natH - 1);
+  let x1 = clamp(bx1 + 1, x0 + 1, natW);
+  let y1 = clamp(by1 + 1, y0 + 1, natH);
+  // 相邻的 OCR 框会相互重叠（同一行左右列或上下紧邻行）：不要向相邻框所在
+  // 方向多扩 1px，也不要把重叠区里邻列/邻行的字形吞进本行墨迹（会让字号
+  // 变大、补丁擦到邻行）。
+  if (otherBoxes) {
+    for (const o of otherBoxes) {
+      if (!o) continue;
+      const ox0 = o.x;
+      const ox1 = o.x + o.width;
+      const oy0 = o.y;
+      const oy1 = o.y + o.height;
+      if (ox0 < bx1 && ox1 > bx0) {
+        if (oy0 >= box.y + box.height * 0.5) {
+          y1 = Math.min(y1, Math.max(by1, Math.floor(oy0)));
+        } else if (oy1 <= box.y + box.height * 0.5) {
+          y0 = Math.max(y0, Math.min(by0, Math.ceil(oy1)));
+        }
+      }
+      if (oy0 < box.y + box.height && oy1 > box.y) {
+        if (ox0 >= box.x + box.width * 0.5 && ox0 < bx1) {
+          const mid = Math.ceil((Math.max(bx0, ox0) + Math.min(bx1, ox1)) / 2);
+          if (mid > x0 + 1) x1 = Math.min(x1, mid);
+        } else if (ox1 <= box.x + box.width * 0.5 && ox1 > bx0) {
+          const mid = Math.floor((Math.max(bx0, ox0) + Math.min(bx1, ox1)) / 2);
+          if (mid < x1 - 1) x0 = Math.max(x0, mid);
+        }
+      }
+    }
+  }
+  const w = x1 - x0;
+  const h = y1 - y0;
+  if (w < 2 || h < 2) return null;
+  let data;
+  try {
+    data = sctx.getImageData(x0, y0, w, h).data;
+  } catch {
+    return null;
+  }
+  const ring = ringTextureAndPalette(box, otherBoxes);
+  const opts =
+    ring.textured && ring.palette && ring.palette.length
+      ? { textured: true, palette: ring.palette }
+      : undefined;
+  const analysis = TL.analyzeRegion(data, w, h, opts);
+  if (!analysis) return null;
+  return { x0, y0, analysis };
+}
+
+function inkBoxOf(entry) {
+  const a = entry.analysis;
+  return {
+    x: entry.x0 + a.ink.x,
+    y: entry.y0 + a.ink.y,
+    w: a.ink.width,
+    h: a.ink.height,
+  };
+}
+
+function fallbackSegment(text, box, kind, lineStart, lineEnd) {
+  return {
+    text,
+    kind,
+    box,
+    inkBox: { x: box.x, y: box.y, w: box.width, h: box.height },
+    analysis: null,
+    regionX: 0,
+    regionY: 0,
+    fontPx: Math.max(8, Math.round(box.height * 0.86)),
+    weight: 400,
+    lineStart,
+    lineEnd,
+    partial: !(lineStart && lineEnd),
+  };
+}
+
+/* 同一行内被很宽空白隔开的多个列（表格/设置项左右列）拆成独立片段。 */
+function splitColumnSegments(text, analysis, entry, inkBox, fontPx, weight, wideGaps) {
+  const tokens = String(text || "").split(/\s+/).filter(Boolean);
+  const edges = [inkBox.x, ...wideGaps.map((g) => entry.x0 + (g.start + g.end) / 2), inkBox.x + inkBox.w];
+  const groups = [];
+  for (let gi = 0; gi < edges.length - 1; gi++) {
+    // 首/尾组向行外多扩 3px，把墨迹边界外残留的淡抗锯齿列一并纳入擦除范围
+    // （与混排片段路径一致；中间组以空白列中点为界，不向邻组扩张）。
+    const padL = gi === 0 ? 3 : 0;
+    const padR = gi === edges.length - 2 ? 3 : 0;
+    const rel0 = clamp(Math.floor(edges[gi] - entry.x0 - padL), 0, analysis.width - 1);
+    const rel1 = clamp(Math.ceil(edges[gi + 1] - entry.x0 + padR), rel0 + 1, analysis.width);
+    let first = -1;
+    let last = -1;
+    for (let x = rel0; x < rel1; x++) {
+      if (analysis.colInk[x] > 0) {
+        if (first < 0) first = x;
+        last = x;
+      }
+    }
+    if (first < 0) continue;
+    groups.push({ sliceX0: rel0, sliceX1: rel1, x0: entry.x0 + first, x1: entry.x0 + last + 1 });
+  }
+  if (groups.length < 2 || tokens.length < groups.length) return null;
+  const tokenWidths = tokens.map((tk) => measureTextWidth(tk, fontPx, weight, transFontFamily(tk)));
+  const spaceW = measureTextWidth(" ", fontPx, weight, FONT_LATIN);
+  const assign = [];
+  let ti = 0;
+  for (let gi = 0; gi < groups.length; gi++) {
+    const g = groups[gi];
+    const gw = g.x1 - g.x0;
+    const needAfter = groups.length - gi - 1;
+    const start = ti;
+    let width = 0;
+    while (ti < tokens.length) {
+      if (tokens.length - ti <= needAfter) break;
+      const add = tokenWidths[ti] + (ti > start ? spaceW : 0);
+      if (ti > start && width + add > gw * 1.3) break;
+      width += add;
+      ti++;
+      if (width >= gw * 0.8) break;
+    }
+    if (ti === start) return null;
+    assign.push(tokens.slice(start, ti));
+  }
+  if (ti < tokens.length) return null;
+  const segs = [];
+  for (let gi = 0; gi < groups.length; gi++) {
+    const g = groups[gi];
+    const seg = TL.sliceAnalysis(analysis, g.sliceX0, g.sliceX1);
+    if (!seg) return null;
+    segs.push({
+      text: assign[gi].join(" "),
+      analysis: seg,
+      inkBox: {
+        x: entry.x0 + g.sliceX0 + seg.ink.x,
+        y: entry.y0 + seg.ink.y,
+        w: seg.ink.width,
+        h: seg.ink.height,
+      },
+      regionX: entry.x0 + g.sliceX0,
+      regionY: entry.y0,
+    });
+  }
+  return segs;
+}
+
+/* 把 OCR 行拆成同类文字的片段：先按字符类别分段，再用检测器 item 框 /
+ * 底图墨迹空白列把切分点对齐到真实文字边界。每段带自己的墨迹框、背景模型、字号和粗细。 */
+function buildSegments(lines) {
+  const sx = selection.x;
+  const sy = selection.y;
+  const out = [];
+  let lineSeq = 0;
+  const entries = [];
+  for (const l of lines) {
+    if (!l || !l.box) continue;
+    const text = String(l.text || "").trim();
+    if (text === "") continue;
+    entries.push({
+      text,
+      box: {
+        x: l.box.x + sx,
+        y: l.box.y + sy,
+        width: l.box.width,
+        height: l.box.height,
+      },
+      items: l.items,
+    });
+  }
+  const boxes = entries.map((e) => e.box);
+  for (const ent of entries) {
+    const text = ent.text;
+    const box = ent.box;
+    const l = { items: ent.items };
+    const chars = Array.from(text);
+    const kinds = classifyChars(chars);
+    const firstKind = kinds[0];
+    const mixed = kinds.some((k) => k !== firstKind);
+    const entry = analyzeImageBox(box, boxes.filter((b) => b !== box));
+    if (!entry) {
+      const seg = fallbackSegment(text, box, firstKind, true, true);
+      seg.line = {
+        id: lineSeq++,
+        box,
+        inkBox: { x: box.x, y: box.y, w: box.width, h: box.height },
+        analysis: null,
+        regionX: 0,
+        regionY: 0,
+        fontPx: seg.fontPx,
+        weight: seg.weight,
+        text,
+      };
+      out.push(seg);
+      continue;
+    }
+    const analysis = entry.analysis;
+    const inkBox = inkBoxOf(entry);
+    const sourceFamily = transFontFamily(text);
+    const ref = measureInk(text, 100, 400, sourceFamily);
+    const inkRatio = Math.max(0.2, (ref.ascent + ref.descent) / 100);
+    let fontPx = TL.solveFontSize(inkBox.h, inkRatio, box.height, 6, 200);
+    // 部分字形在 100px 下的墨迹比例与目标字号光栅化后的墨高不一致（如「取消」
+    // 在 16px 时墨高只有 13px，按比例估算会偏低到 13.4px）。估算字号下测得
+    // 墨高与实测墨高相差 ≥1px 时，按实测墨高搜索最接近的字号。
+    const curInk = measureInk(text, fontPx, 400, sourceFamily);
+    const inkH = (f) => {
+      const m = measureInk(text, f, 400, sourceFamily);
+      return m.ascent + m.descent;
+    };
+    if (Math.abs(curInk.ascent + curInk.descent - inkBox.h) >= 1) {
+      // 墨高随字号单调不减，二分查找满足 inkH(f) <= inkBox.h + 0.5 的最大字号
+      // （步长 0.5px，约 9 次 measureText）。
+      let lo = 12;
+      let hi = 400;
+      let best = 0;
+      while (lo <= hi) {
+        const mid = (lo + hi) >> 1;
+        if (inkH(mid / 2) <= inkBox.h + 0.5) {
+          best = mid;
+          lo = mid + 1;
+        } else {
+          hi = mid - 1;
+        }
+      }
+      const bestF = best / 2;
+      if (bestF > 0 && Math.abs(bestF - fontPx) > 0.75) fontPx = bestF;
+    }
+    const weight = detectWeight(analysis, text, fontPx, sourceFamily);
+    const lineInfo = {
+      id: lineSeq++,
+      box,
+      inkBox,
+      analysis,
+      regionX: entry.x0,
+      regionY: entry.y0,
+      fontPx,
+      weight,
+      text,
+    };
+    const inkLeftRel = inkBox.x - entry.x0;
+    const inkRightRel = inkBox.x + inkBox.w - entry.x0;
+    const gapsAll = TL.blankRuns(analysis.colInk, inkLeftRel, inkRightRel);
+    if (!mixed) {
+      const wideGaps = gapsAll.filter((g) => g.end - g.start >= Math.max(fontPx * 1.2, 14));
+      const colSegs = wideGaps.length
+        ? splitColumnSegments(text, analysis, entry, inkBox, fontPx, weight, wideGaps)
+        : null;
+      if (colSegs) {
+        for (const cs of colSegs) {
+          out.push({
+            text: cs.text,
+            kind: firstKind,
+            box,
+            inkBox: cs.inkBox,
+            analysis: cs.analysis,
+            regionX: cs.regionX,
+            regionY: cs.regionY,
+            fontPx,
+            weight,
+            lineStart: true,
+            lineEnd: true,
+            partial: false,
+            line: lineInfo,
+          });
+        }
+        continue;
+      }
+      out.push({
+        text,
+        kind: firstKind,
+        box,
+        inkBox,
+        analysis,
+        regionX: entry.x0,
+        regionY: entry.y0,
+        fontPx,
+        weight,
+        lineStart: true,
+        lineEnd: true,
+        partial: false,
+        line: lineInfo,
+      });
+      continue;
+    }
+
+    const runs = [];
+    for (let start = 0, i = 1; i <= chars.length; i++) {
+      if (i < chars.length && kinds[i] === kinds[start]) continue;
+      runs.push({ start, end: i, kind: kinds[start] });
+      start = i;
+    }
+    const charWidths = chars.map((ch) => {
+      const fam = isCjkChar(ch) ? FONT_CJK : FONT_LATIN;
+      return Math.max(1, measureTextWidth(ch, fontPx, weight, fam));
+    });
+    const totalW = charWidths.reduce((s, w) => s + w, 0) || 1;
+    const gapsWide = gapsAll.filter((g) => g.end - g.start >= Math.max(1.5, fontPx * 0.14));
+    const gapCandidates = gapsWide.map((g) => entry.x0 + (g.start + g.end) / 2);
+    const allGapCandidates = gapsAll.map((g) => entry.x0 + (g.start + g.end) / 2);
+    const spans = TL.locateItemSpans(text, l.items);
+    const boundaries = [];
+    for (let r = 1; r < runs.length; r++) {
+      const b = runs[r].start;
+      let prefix = 0;
+      for (let i = 0; i < b; i++) prefix += charWidths[i];
+      let est = inkBox.x + (prefix / totalW) * inkBox.w;
+      if (spans) {
+        for (let si = 0; si < spans.length - 1; si++) {
+          const prevSpan = spans[si];
+          const nextSpan = spans[si + 1];
+          if (prevSpan.end <= b && nextSpan.start >= b) {
+            est = (prevSpan.box.x + prevSpan.box.width + nextSpan.box.x) / 2 + sx;
+            break;
+          }
+        }
+      }
+      let snapped = TL.snapBoundary(est, gapCandidates, Math.max(4, fontPx * 0.75));
+      if (snapped === est) snapped = TL.snapBoundary(est, allGapCandidates, Math.max(2, fontPx * 0.4));
+      boundaries.push(snapped);
+    }
+    const edges = [inkBox.x, ...boundaries, inkBox.x + inkBox.w];
+    for (let i = 1; i < edges.length - 1; i++) {
+      edges[i] = clamp(edges[i], edges[i - 1] + 1, inkBox.x + inkBox.w - (edges.length - 1 - i));
+    }
+    runs.forEach((run, r) => {
+      const piece = chars.slice(run.start, run.end).join("");
+      if (piece.trim() === "") return;
+      const x0 = edges[r];
+      const x1 = edges[r + 1];
+      if (x1 - x0 < 1) return;
+      // 首/尾片段向行外多扩 3px，把墨迹边界外残留的淡抗锯齿一并纳入擦除范围。
+      const padL = r === 0 ? 3 : 0;
+      const padR = r === runs.length - 1 ? 3 : 0;
+      const sliceX0 = clamp(Math.floor(x0 - padL - entry.x0), 0, analysis.width - 1);
+      const sliceX1 = clamp(Math.ceil(x1 + padR - entry.x0), sliceX0 + 1, analysis.width);
+      const seg = TL.sliceAnalysis(analysis, sliceX0, sliceX1);
+      if (!seg) return;
+      out.push({
+        text: piece.trim(),
+        kind: run.kind,
+        box,
+        inkBox: {
+          x: entry.x0 + sliceX0 + seg.ink.x,
+          y: entry.y0 + seg.ink.y,
+          w: seg.ink.width,
+          h: seg.ink.height,
+        },
+        analysis: seg,
+        regionX: entry.x0 + sliceX0,
+        regionY: entry.y0,
+        fontPx,
+        weight,
+        lineStart: run.start === 0,
+        lineEnd: run.end === chars.length,
+        partial: true,
+        line: lineInfo,
+      });
+    });
+  }
+  return out;
+}
+
+function alignedPair(a, b, tol) {
+  const t = tol * 0.8;
+  const ar = a.inkBox.x + a.inkBox.w;
+  const br = b.inkBox.x + b.inkBox.w;
+  return (
+    Math.abs(a.inkBox.x - b.inkBox.x) <= t ||
+    Math.abs(ar - br) <= t ||
+    Math.abs(a.inkBox.x + a.inkBox.w / 2 - (b.inkBox.x + b.inkBox.w / 2)) <= t
+  );
+}
+
+function axisAligned(align, a, b, tol) {
+  const t = tol * 0.8;
+  if (align === "center") {
+    return Math.abs(a.inkBox.x + a.inkBox.w / 2 - (b.inkBox.x + b.inkBox.w / 2)) <= t;
+  }
+  if (align === "right") {
+    return Math.abs(a.inkBox.x + a.inkBox.w - (b.inkBox.x + b.inkBox.w)) <= t;
+  }
+  return Math.abs(a.inkBox.x - b.inkBox.x) <= t;
+}
+
+/* 判断两行墨迹框的对齐方式：left / center / right / null（无法判断）。
+ * 多种对齐同时落在容差内时取残差最小的一种（右对齐数值列常等宽，左/右/中
+ * 都会“对齐”，此时右边残差最小）。 */
+function pairAlignKind(a, b, tol) {
+  const t = tol * 0.8;
+  const dl = Math.abs(a.inkBox.x - b.inkBox.x);
+  const dr = Math.abs(a.inkBox.x + a.inkBox.w - (b.inkBox.x + b.inkBox.w));
+  const dc = Math.abs(a.inkBox.x + a.inkBox.w / 2 - (b.inkBox.x + b.inkBox.w / 2));
+  const l = dl <= t;
+  const r = dr <= t;
+  const c = dc <= t;
+  if (!l && !r && !c) return null;
+  if (l && dl <= dr + 0.5 && dl <= dc + 0.5) return "left";
+  if (r && dr <= dc + 0.5) return "right";
+  if (c) return "center";
+  if (l) return "left";
+  if (r) return "right";
+  return null;
+}
+
 function startPara(it) {
   return {
     lines: [it],
-    x: it.x,
-    y: it.y,
-    right: it.x + it.w,
-    bottom: it.y + it.h,
+    box: { x: it.inkBox.x, y: it.inkBox.y, width: it.inkBox.w, height: it.inkBox.h },
   };
 }
 
 function finishPara(cur) {
-  const box = {
-    x: cur.x,
-    y: cur.y,
-    width: cur.right - cur.x,
-    height: cur.bottom - cur.y,
-  };
-  // 逐行边界拼接（修正 CJK/英文混排时的单词粘连）。
-  let text = cur.lines[0].text;
-  for (let i = 1; i < cur.lines.length; i++) {
-    text = joinLineText(text, cur.lines[i].text);
+  const lines = cur.lines;
+  let left = Infinity;
+  let top = Infinity;
+  let right = -Infinity;
+  let bottom = -Infinity;
+  for (const l of lines) {
+    const b = l.inkBox;
+    left = Math.min(left, b.x);
+    top = Math.min(top, b.y);
+    right = Math.max(right, b.x + b.w);
+    bottom = Math.max(bottom, b.y + b.h);
   }
-  // 原文每行的行框（原图坐标），译文排版与背景填充按行走。
-  const rows = cur.lines.map((l) => ({ x: l.x, y: l.y, w: l.w, h: l.h }));
-  // 平均行距：相邻行 y 间距平均；单行用行框高度。
+  const box = { x: left, y: top, width: right - left, height: bottom - top };
+  let text = lines[0].text;
+  for (let i = 1; i < lines.length; i++) text = joinLineText(text, lines[i].text);
+  const fontList = lines.map((l) => l.fontPx).sort((a, b) => a - b);
+  const fontPx = fontList[(fontList.length - 1) >> 1] || 14;
+  const weight = lines.filter((l) => l.weight >= 600).length * 2 >= lines.length ? 700 : 400;
+  const rows = lines.map((l) => {
+    const fam = transFontFamily(l.text);
+    const m = measureInk(l.text, l.fontPx, l.weight, fam);
+    return {
+      inkBox: l.inkBox,
+      analysis: l.analysis,
+      regionX: l.regionX,
+      regionY: l.regionY,
+      text: l.text,
+      fontPx: l.fontPx,
+      weight: l.weight,
+      baselineY: l.inkBox.y + l.inkBox.h - m.descent,
+    };
+  });
   let lineStep;
   if (rows.length > 1) {
-    let sum = 0;
-    for (let i = 1; i < rows.length; i++) sum += rows[i].y - rows[i - 1].y;
-    lineStep = sum / (rows.length - 1);
+    const steps = [];
+    for (let i = 1; i < rows.length; i++) steps.push(rows[i].baselineY - rows[i - 1].baselineY);
+    lineStep = medianNumber(steps);
   } else {
-    lineStep = rows[0].h;
+    lineStep = Math.round(fontPx * 1.35);
   }
-  const lineH = cur.lines.reduce((s, l) => s + l.h, 0) / cur.lines.length;
-  return { box, text, rows, lineStep, lineH };
+  // Only accept a clear line-edge winner; equal-width centered blocks look
+  // left-aligned from edges alone and are resolved from container margins later.
+  // Two-line blocks prefer left unless the left edge clearly disagrees, and
+  // hanging-indent list continuations are always left-aligned.
+  let alignment = null;
+  if (lines.length >= 2) {
+    const left = lines.map((l) => l.inkBox.x);
+    const right = lines.map((l) => l.inkBox.x + l.inkBox.w);
+    const center = lines.map((l) => l.inkBox.x + l.inkBox.w / 2);
+    const spread = (arr) => Math.max.apply(null, arr) - Math.min.apply(null, arr);
+    const ls = spread(left);
+    const rs = spread(right);
+    const cs = spread(center);
+    const tol = Math.max(4, avgInkH(lines) * 0.75);
+    const listCont = linesAreListContinuation(lines);
+    const tolL = listCont
+      ? Math.max(tol, fontPx * 1.5)
+      : lines.length === 2
+        ? Math.max(tol, fontPx * 1.1)
+        : tol;
+    if (listCont && ls <= tolL) {
+      alignment = "left";
+    } else if (lines.length === 2) {
+      if (ls <= tolL) alignment = "left";
+      else if (cs <= tol) alignment = "center";
+      else if (rs <= tol) alignment = "right";
+    } else if (ls <= tol && cs > tol && rs > tol) alignment = "left";
+    else if (cs <= tol && ls > tol && rs > tol) alignment = "center";
+    else if (rs <= tol && ls > tol && cs > tol) alignment = "right";
+  }
+  const sortY = lines.reduce((m, l) => Math.min(m, l.box.y), Infinity);
+  const partial = lines.some((l) => l.partial);
+  const lineInfo = lines.length === 1 ? lines[0].line || null : null;
+  return { box, text, rows, lineStep, lineH: avgInkH(lines), fontPx, weight, alignment, sortY, partial, lineInfo };
+}
+
+function looksLikeListItem(text) {
+  return /^\s*(?:[•·▪◦‣⁃●○■□◆◇※→]|(?:[-–—*+]|\d{1,3}[.)、]|[A-Za-z][.)])\s+)/.test(
+    String(text || ""),
+  );
+}
+
+function linesAreListContinuation(lines) {
+  if (!lines || !lines.length || !looksLikeListItem(lines[0].text)) return false;
+  for (let i = 1; i < lines.length; i++) {
+    if (!/^[a-z\u3000-\u303f\u4e00-\u9fff]/.test(String(lines[i].text || "").trim())) return false;
+  }
+  return true;
+}
+
+/* 纯数值/货币单元格（如表格数字列），禁止跨行合并成段落。 */
+function isNumericCell(text) {
+  const s = String(text || "").trim();
+  if (!s || !/\d/.test(s)) return false;
+  return /^[$€£¥￥+\-–—()\s\d.,%:;/]+$/.test(s);
+}
+
+function hasRowNeighbor(item, items) {
+  const b = item.inkBox;
+  for (const it of items) {
+    if (it === item) continue;
+    const o = it.inkBox;
+    const overlap = Math.min(b.y + b.h, o.y + o.h) - Math.max(b.y, o.y);
+    if (overlap < Math.min(b.h, o.h) * 0.5) continue;
+    if (o.x >= b.x + b.w + 1 || o.x + o.w <= b.x - 1) return true;
+  }
+  return false;
+}
+
+function hasLineBetween(prev, cand, items) {
+  const top = prev.inkBox.y;
+  const bottom = cand.inkBox.y;
+  const x0 = Math.min(prev.inkBox.x, cand.inkBox.x);
+  const x1 = Math.max(prev.inkBox.x + prev.inkBox.w, cand.inkBox.x + cand.inkBox.w);
+  for (const it of items) {
+    if (it === prev || it === cand) continue;
+    const y = it.inkBox.y;
+    if (y <= top + 1 || y >= bottom - 1) continue;
+    if (it.inkBox.x + it.inkBox.w <= x0 || it.inkBox.x >= x1) continue;
+    return true;
+  }
+  return false;
+}
+
+/* 相邻行合并成段落。行框/对齐/行距都按墨迹框算，支持左/中/右对齐的多行块；
+ * 列表项、表格行（同行有左右列）、中间夹了其他文字的行、颜色/字号差太多的行不合并。 */
+function mergeLines(lines) {
+  const items = buildSegments(lines);
+  items.sort((a, b) => a.box.y - b.box.y || a.inkBox.x - b.inkBox.x);
+  const paras = [];
+  const used = new Array(items.length).fill(false);
+  for (let i = 0; i < items.length; i++) {
+    if (used[i]) continue;
+    const it = items[i];
+    used[i] = true;
+    const cur = startPara(it);
+    let searching = true;
+    while (searching) {
+      searching = false;
+      const prev = cur.lines[cur.lines.length - 1];
+      const curAlign =
+        cur.lines.length >= 2
+          ? linesAreListContinuation(cur.lines)
+            ? "left"
+            : TL.alignmentOf(
+                cur.lines.map((l) => ({ x: l.inkBox.x, w: l.inkBox.w })),
+                Math.max(4, avgInkH(cur.lines) * 0.75),
+              )
+          : null;
+      const curFont = medianNumber(cur.lines.map((l) => l.fontPx)) || 14;
+      let bestIdx = -1;
+      let bestPitch = Infinity;
+      for (let j = 0; j < items.length; j++) {
+        if (used[j]) continue;
+        const cand = items[j];
+        const pitch = cand.inkBox.y - prev.inkBox.y;
+        const lineH = (prev.inkBox.h + cand.inkBox.h) / 2;
+        if (pitch < lineH * 0.5) continue;
+        if (cand.kind !== prev.kind) continue;
+        if (!prev.lineEnd || !cand.lineStart) continue;
+        // 列表项不与其他项合并；但列表项自己的续行（小写字母或 CJK 开头、
+        // 行距紧凑且左对齐）应并回同一段，避免把换行拆成独立段落。
+        const candItem = looksLikeListItem(cand.text);
+        if (candItem) continue;
+        if (isNumericCell(prev.text) && isNumericCell(cand.text)) continue;
+        const prevInList = looksLikeListItem(prev.text) || linesAreListContinuation(cur.lines);
+        const listCont =
+          prevInList && /^[a-z\u3000-\u303f\u4e00-\u9fff]/.test(cand.text.trim());
+        if (prevInList && !listCont) continue;
+        if (hasRowNeighbor(prev, items) || hasRowNeighbor(cand, items)) continue;
+        if (hasLineBetween(prev, cand, items)) continue;
+        const prevFg = prev.analysis ? prev.analysis.fg : [0, 0, 0];
+        const candFg = cand.analysis ? cand.analysis.fg : [0, 0, 0];
+        if (TL.colorDist(prevFg, candFg) > 90) continue;
+        const tol = Math.max(lineH * 0.75, 4);
+        const maxFont = Math.max(curFont, cand.fontPx);
+        let kind;
+        if (listCont) {
+          // 悬挂缩进容差放宽到 1.5×字号，覆盖 17–19px 的列表续行缩进。
+          if (Math.abs(prev.inkBox.x - cand.inkBox.x) > Math.max(tol, maxFont * 1.5)) continue;
+          kind = "left";
+        } else if (curAlign) {
+          if (!axisAligned(curAlign, prev, cand, tol)) continue;
+          kind = curAlign;
+        } else {
+          kind = pairAlignKind(prev, cand, tol);
+          if (!kind) continue;
+        }
+        // 右对齐/居中的多行块只在行距非常紧凑（≤1.2 倍字号）、宽度基本
+        // 一致且不含数字时才合并；数值列/表格行绝不跨行合并。
+        const tight = kind === "right" || kind === "center";
+        if (tight) {
+          if (/\d/.test(prev.text) || /\d/.test(cand.text)) continue;
+          if (pitch > maxFont * 1.2) continue;
+          const maxW = Math.max(prev.inkBox.w, cand.inkBox.w);
+          if (prev.inkBox.w < maxW * 0.85) continue;
+          if (Math.abs(prev.inkBox.w - cand.inkBox.w) > maxW * 0.15) continue;
+        } else if (pitch > maxFont * 1.85) {
+          continue;
+        }
+        if (pitch < bestPitch) {
+          bestPitch = pitch;
+          bestIdx = j;
+        }
+      }
+      if (bestIdx >= 0) {
+        const cand = items[bestIdx];
+        used[bestIdx] = true;
+        cur.lines.push(cand);
+        searching = true;
+      }
+    }
+    paras.push(finishPara(cur));
+  }
+  paras.sort((a, b) => a.sortY - b.sortY || a.box.x - b.box.x);
+  return paras;
+}
+
+/* --------------------------- 原位翻译：空白探测 / 绘制 --------------------------- */
+
+/* --------------------------- 原位翻译：局部背景采样 --------------------------- */
+
+const SCAN_TOL = 30; // 单通道最大允许偏差（局部背景重建后的残差）
+
+function maxChanDiff(a, b) {
+  const dr = Math.abs(a[0] - b[0]);
+  const dg = Math.abs(a[1] - b[1]);
+  const db = Math.abs(a[2] - b[2]);
+  return dr > dg ? (dr > db ? dr : db) : dg > db ? dg : db;
+}
+
+function medianRgb(list) {
+  if (!list || list.length === 0) return null;
+  const r = [];
+  const g = [];
+  const b = [];
+  for (const s of list) {
+    r.push(s[0]);
+    g.push(s[1]);
+    b.push(s[2]);
+  }
+  r.sort((x, y) => x - y);
+  g.sort((x, y) => x - y);
+  b.sort((x, y) => x - y);
+  const m = list.length >> 1;
+  if (list.length % 2 === 1) return [r[m], g[m], b[m]];
+  return [(r[m - 1] + r[m]) / 2, (g[m - 1] + g[m]) / 2, (b[m - 1] + b[m]) / 2];
+}
+
+function selectionBounds() {
+  if (!selection) return { x0: 0, y0: 0, x1: natW, y1: natH };
+  const x0 = clamp(Math.floor(selection.x), 0, natW);
+  const y0 = clamp(Math.floor(selection.y), 0, natH);
+  const x1 = clamp(Math.ceil(selection.x + selection.w), x0, natW);
+  const y1 = clamp(Math.ceil(selection.y + selection.h), y0, natH);
+  return { x0, y0, x1, y1 };
+}
+
+function readStrip(x, y, w, h) {
+  const x0 = clamp(Math.floor(x), 0, natW);
+  const y0 = clamp(Math.floor(y), 0, natH);
+  const x1 = clamp(Math.ceil(x + w), x0, natW);
+  const y1 = clamp(Math.ceil(y + h), y0, natH);
+  if (x1 <= x0 || y1 <= y0) return null;
+  let data;
+  try {
+    data = sctx.getImageData(x0, y0, x1 - x0, y1 - y0).data;
+  } catch {
+    return null;
+  }
+  return { x: x0, y: y0, w: x1 - x0, h: y1 - y0, data };
+}
+
+function stripPx(strip, x, y) {
+  const i = ((y - strip.y) * strip.w + (x - strip.x)) * 4;
+  return [strip.data[i], strip.data[i + 1], strip.data[i + 2]];
+}
+
+function inkLikeColor(c, fg, bg) {
+  if (!fg) return false;
+  return TL.colorDist(c, fg) <= Math.max(36, TL.colorDist(bg, fg) * 0.35);
+}
+
+function fillSide(arr) {
+  let last = null;
+  for (let i = 0; i < arr.length; i++) {
+    if (arr[i]) last = arr[i];
+    else if (last) arr[i] = last;
+  }
+  last = null;
+  for (let i = arr.length - 1; i >= 0; i--) {
+    if (arr[i]) last = arr[i];
+    else if (last) arr[i] = last;
+  }
+}
+
+/* 行带 [y0, y1) 上方/下方各至多 3 行、左右各 3 列中值采样，逐列纵向插值。
+ * 返回 (x, y) => [r,g,b]；上下都采不到样本时返回 null。
+ * 传入 fg 时剔除疑似前景墨迹的样本，避免相邻文字污染背景。 */
+function columnBgModel(x0, x1, y0, y1, fg, bg) {
+  const sb = selectionBounds();
+  const K = 3;
+  x0 = clamp(Math.floor(x0), sb.x0, sb.x1);
+  x1 = clamp(Math.ceil(x1), x0, sb.x1);
+  y0 = clamp(Math.floor(y0), sb.y0, sb.y1);
+  y1 = clamp(Math.ceil(y1), y0, sb.y1);
+  const w = x1 - x0;
+  if (w <= 0) return null;
+  const upH = Math.min(K, y0 - sb.y0);
+  const dnH = Math.min(K, sb.y1 - y1);
+  if (upH <= 0 && dnH <= 0) return null;
+  const strip = readStrip(x0, y0 - upH, w, upH + (y1 - y0) + dnH);
+  if (!strip) return null;
+  const top = new Array(w).fill(null);
+  const bot = new Array(w).fill(null);
+  for (let i = 0; i < w; i++) {
+    const x = x0 + i;
+    // 只采同一列：横向 3 列中值会被相邻条纹/边缘带偏（周期 2 的竖条纹会翻成反色）。
+    const ts = [];
+    for (let k = 0; k < upH; k++) {
+      const c = stripPx(strip, x, y0 - upH + k);
+      if (!inkLikeColor(c, fg, bg)) ts.push(c);
+    }
+    if (ts.length) top[i] = medianRgb(ts);
+    const bs = [];
+    for (let k = 0; k < dnH; k++) {
+      const c = stripPx(strip, x, y1 + k);
+      if (!inkLikeColor(c, fg, bg)) bs.push(c);
+    }
+    if (bs.length) bot[i] = medianRgb(bs);
+  }
+  if (!top.some(Boolean) && !bot.some(Boolean)) return null;
+  fillSide(top);
+  fillSide(bot);
+  const t0 = y0 - upH / 2;
+  const t1 = y1 + dnH / 2;
+  const span = t1 - t0 || 1;
+  return (x, y) => {
+    const i = clamp(Math.floor(x) - x0, 0, w - 1);
+    const T = top[i];
+    const B = bot[i];
+    if (!T && !B) return null;
+    const a = T || B;
+    const b = B || T;
+    const t = clamp((y - t0) / span, 0, 1);
+    return [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t];
+  };
+}
+
+/* 矩形 [x0, x1)×[y0, y1) 左侧/右侧各至多 3 列、上下各 3 行中值采样，逐行横向插值。
+ * 左右都采不到样本时返回 null。 */
+function rowBgModel(x0, x1, y0, y1, fg, bg) {
+  const sb = selectionBounds();
+  const K = 3;
+  x0 = clamp(Math.floor(x0), sb.x0, sb.x1);
+  x1 = clamp(Math.ceil(x1), x0, sb.x1);
+  y0 = clamp(Math.floor(y0), sb.y0, sb.y1);
+  y1 = clamp(Math.ceil(y1), y0, sb.y1);
+  const h = y1 - y0;
+  if (h <= 0) return null;
+  const lw = Math.min(K, x0 - sb.x0);
+  const rw = Math.min(K, sb.x1 - x1);
+  if (lw <= 0 && rw <= 0) return null;
+  const strip = readStrip(x0 - lw, y0, lw + (x1 - x0) + rw, h);
+  if (!strip) return null;
+  const left = new Array(h).fill(null);
+  const right = new Array(h).fill(null);
+  for (let i = 0; i < h; i++) {
+    const y = y0 + i;
+    // 只采同一行：纵向 3 行中值会被相邻条纹/边缘带偏（周期 2 的横条纹会翻成反色）。
+    const ls = [];
+    for (let k = 0; k < lw; k++) {
+      const c = stripPx(strip, x0 - lw + k, y);
+      if (!inkLikeColor(c, fg, bg)) ls.push(c);
+    }
+    if (ls.length) left[i] = medianRgb(ls);
+    const rs = [];
+    for (let k = 0; k < rw; k++) {
+      const c = stripPx(strip, x1 + k, y);
+      if (!inkLikeColor(c, fg, bg)) rs.push(c);
+    }
+    if (rs.length) right[i] = medianRgb(rs);
+  }
+  if (!left.some(Boolean) && !right.some(Boolean)) return null;
+  fillSide(left);
+  fillSide(right);
+  const l0 = x0 - lw / 2;
+  const l1 = x1 + rw / 2;
+  const span = l1 - l0 || 1;
+  return (x, y) => {
+    const i = clamp(Math.floor(y) - y0, 0, h - 1);
+    const L = left[i];
+    const R = right[i];
+    if (!L && !R) return null;
+    const a = L || R;
+    const b = R || L;
+    const t = clamp((x - l0) / span, 0, 1);
+    return [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t];
+  };
+}
+
+/* 用矩形上下（"v"）或左右（"h"）的局部背景样本逐列/逐行插值重建矩形区域，
+ * 返回不透明 patch；样本全部被前景污染或采不到时返回 null（调用方退回平涂）。 */
+function reconstructRectBg(x0, y0, x1, y1, mode, fg, bg) {
+  x0 = clamp(Math.floor(x0), 0, natW);
+  y0 = clamp(Math.floor(y0), 0, natH);
+  x1 = clamp(Math.ceil(x1), x0, natW);
+  y1 = clamp(Math.ceil(y1), y0, natH);
+  const w = x1 - x0;
+  const h = y1 - y0;
+  if (w <= 0 || h <= 0) return null;
+  const model =
+    mode === "h" ? rowBgModel(x0, x1, y0, y1, fg, bg) : columnBgModel(x0, x1, y0, y1, fg, bg);
+  if (!model) return null;
+  const out = new Uint8ClampedArray(w * h * 4);
+  for (let y = y0; y < y1; y++) {
+    for (let x = x0; x < x1; x++) {
+      const c = model(x, y) || bg;
+      const idx = ((y - y0) * w + (x - x0)) * 4;
+      out[idx] = c[0];
+      out[idx + 1] = c[1];
+      out[idx + 2] = c[2];
+      out[idx + 3] = 255;
+    }
+  }
+  return { x: x0, y: y0, width: w, height: h, data: out };
+}
+
+/* 从 box 向左/右扫描连续空白列（返回像素数）。
+ * 用行带上下方局部背景逐列插值判断，能适应渐变和照片背景；
+ * 纹理残差超过阈值即停止，不会把纹理当作可扩展空白。 */
+function scanFreeCols(box, bg, dir, selL, selR, occupied, allInk) {
+  if (backgroundIsTextured(box, allInk)) return 0;
+  const y0 = clamp(Math.floor(box.y), 0, natH - 1);
+  const y1 = clamp(Math.ceil(box.y + box.height), y0 + 1, natH);
+  const h = y1 - y0;
+  const boxRight = box.x + box.width;
+  const boxLeft = box.x;
+  if (dir > 0) {
+    // Skip the glyph antialiasing fringe just outside the tight ink box.
+    const start = clamp(Math.ceil(boxRight) + 2, 0, natW);
+    const end = clamp(Math.floor(selR), start, natW);
+    const w = end - start;
+    if (w <= 0) return 0;
+    const model = columnBgModel(start, end, y0, y1, null, bg);
+    const strip = readStrip(Math.max(0, start - 1), y0, w + (start > 0 ? 1 : 0), h);
+    if (!strip) return 0;
+    let free = 0;
+    for (let x = start; x < end; x++) {
+      let ok = true;
+      for (let y = y0; y < y1; y++) {
+        const exp = (model && model(x, y)) || bg;
+        const c = stripPx(strip, x, y);
+        if (maxChanDiff(c, exp) > SCAN_TOL) {
+          ok = false;
+          break;
+        }
+        // 容器边界（按钮/色块边缘）：相邻列背景突变即停止扩展。
+        if (x > start && x > 0 && maxChanDiff(c, stripPx(strip, x - 1, y)) > 24) {
+          ok = false;
+          break;
+        }
+      }
+      if (!ok) break;
+      free++;
+    }
+    for (const r of occupied) {
+      if (r.y + r.height <= y0 || r.y >= y1) continue;
+      if (r.x >= boxRight) free = Math.min(free, Math.max(0, Math.floor(r.x - boxRight)));
+    }
+    if (allInk) {
+      for (const o of allInk) {
+        const ow = o.w != null ? o.w : o.width;
+        const oh = o.h != null ? o.h : o.height;
+        if (o.y + oh <= y0 || o.y >= y1) continue;
+        if (o.x >= boxRight) free = Math.min(free, Math.max(0, Math.floor(o.x - boxRight)));
+      }
+    }
+    return free;
+  }
+  const start = clamp(Math.floor(boxLeft) - 2, 0, natW);
+  const end = clamp(Math.ceil(selL), 0, start);
+  const w = start - end;
+  if (w <= 0) return 0;
+  const model = columnBgModel(end, start, y0, y1, null, bg);
+  const strip = readStrip(end, y0, w + (start < natW ? 1 : 0), h);
+  if (!strip) return 0;
+  let free = 0;
+  for (let x = start - 1; x >= end; x--) {
+    let ok = true;
+    for (let y = y0; y < y1; y++) {
+      const exp = (model && model(x, y)) || bg;
+      const c = stripPx(strip, x, y);
+      if (maxChanDiff(c, exp) > SCAN_TOL) {
+        ok = false;
+        break;
+      }
+      if (x < start - 1 && x + 1 < natW && maxChanDiff(c, stripPx(strip, x + 1, y)) > 24) {
+        ok = false;
+        break;
+      }
+    }
+    if (!ok) break;
+    free++;
+  }
+  for (const r of occupied) {
+    if (r.y + r.height <= y0 || r.y >= y1) continue;
+    if (r.x + r.width <= boxLeft) {
+      free = Math.min(free, Math.max(0, Math.floor(boxLeft - (r.x + r.width))));
+    }
+  }
+  if (allInk) {
+    for (const o of allInk) {
+      const ow = o.w != null ? o.w : o.width;
+      const oh = o.h != null ? o.h : o.height;
+      if (o.y + oh <= y0 || o.y >= y1) continue;
+      if (o.x + ow <= boxLeft) {
+        free = Math.min(free, Math.max(0, Math.floor(boxLeft - (o.x + ow))));
+      }
+    }
+  }
+  return free;
+}
+
+/* 高纹理背景上的单行块扩展：不重绘背景（trans 透明，原纹理直接透出），
+ * 仅按选区/已占用区域/其他原文墨迹框和上限计算安全空间。 */
+function scanFreeColsGeometry(box, dir, selL, selR, occupied, allInk, maxFree) {
+  const y0 = clamp(Math.floor(box.y), 0, natH - 1);
+  const y1 = clamp(Math.ceil(box.y + box.height), y0 + 1, natH);
+  const boxRight = box.x + box.width;
+  const boxLeft = box.x;
+  const cap = Math.max(0, Math.floor(maxFree));
+  if (dir > 0) {
+    const start = clamp(Math.ceil(boxRight) + 2, 0, natW);
+    let free = Math.min(cap, Math.max(0, Math.floor(selR) - start));
+    for (const r of occupied) {
+      if (r.y + r.height <= y0 || r.y >= y1) continue;
+      if (r.x >= boxRight) free = Math.min(free, Math.max(0, Math.floor(r.x - start)));
+    }
+    if (allInk) {
+      for (const o of allInk) {
+        const ow = o.w != null ? o.w : o.width;
+        const oh = o.h != null ? o.h : o.height;
+        if (o.y + oh <= y0 || o.y >= y1) continue;
+        if (o.x >= boxRight) free = Math.min(free, Math.max(0, Math.floor(o.x - start)));
+      }
+    }
+    return Math.max(0, free);
+  }
+  const start = clamp(Math.floor(boxLeft) - 2, 0, natW);
+  let free = Math.min(cap, Math.max(0, start - Math.ceil(selL)));
+  for (const r of occupied) {
+    if (r.y + r.height <= y0 || r.y >= y1) continue;
+    if (r.x + r.width <= boxLeft) free = Math.min(free, Math.max(0, start - Math.ceil(r.x + r.width)));
+  }
+  if (allInk) {
+    for (const o of allInk) {
+      const ow = o.w != null ? o.w : o.width;
+      const oh = o.h != null ? o.h : o.height;
+      if (o.y + oh <= y0 || o.y >= y1) continue;
+      if (o.x + ow <= boxLeft) free = Math.min(free, Math.max(0, start - Math.ceil(o.x + ow)));
+    }
+  }
+  return Math.max(0, free);
+}
+
+/* 从 box 向下扫描连续空白行（返回像素数），用左右两侧局部背景逐行插值判断。 */
+function scanFreeRowsBelow(box, bg, selB, occupied, allInk) {
+  if (backgroundIsTextured(box, allInk)) return 0;
+  const x0 = clamp(Math.floor(box.x), 0, natW - 1);
+  const x1 = clamp(Math.ceil(box.x + box.width), x0 + 1, natW);
+  const y0 = clamp(Math.ceil(box.y + box.height), 0, natH);
+  const y1 = clamp(Math.floor(selB), y0, natH);
+  if (y1 <= y0) return 0;
+  const w = x1 - x0;
+  const h = y1 - y0;
+  const model = rowBgModel(x0, x1, y0, y1, null, bg);
+  const strip = readStrip(x0, y0, w, h);
+  if (!strip) return 0;
+  let free = 0;
+  for (let y = y0; y < y1; y++) {
+    let ok = true;
+    for (let x = x0; x < x1; x++) {
+      const exp = (model && model(x, y)) || bg;
+      if (maxChanDiff(stripPx(strip, x, y), exp) > SCAN_TOL) {
+        ok = false;
+        break;
+      }
+    }
+    if (!ok) {
+      // Ignore the glyph antialiasing fringe directly under the tight ink box.
+      if (y - y0 < 2) continue;
+      break;
+    }
+    free = y - y0 + 1;
+  }
+  for (const r of occupied) {
+    if (r.x + r.width <= x0 || r.x >= x1) continue;
+    if (r.y >= y0) free = Math.min(free, Math.max(0, Math.floor(r.y - y0)));
+  }
+  if (allInk) {
+    for (const o of allInk) {
+      const ow = o.w != null ? o.w : o.width;
+      const oh = o.h != null ? o.h : o.height;
+      if (o.x + ow <= x0 || o.x >= x1) continue;
+      if (o.y >= y0) free = Math.min(free, Math.max(0, Math.floor(o.y - y0)));
+    }
+  }
+  return free;
+}
+
+function colHasContent(strip, x, y0, y1, model, bg) {
+  for (let y = y0; y < y1; y++) {
+    const exp = (model && model(x, y)) || bg;
+    if (maxChanDiff(stripPx(strip, x, y), exp) > SCAN_TOL) return true;
+  }
+  return false;
+}
+
+/* 块对齐推断：只在左右两侧都找到真实内容/容器边界（或两侧都没有任何内容，
+ * 选区边缘才代表容器）时才判居中/右对齐；单侧有内容时不能把选区边缘
+ * 当作容器边界，否则贴左的按钮文字会被误判成右对齐。 */
+function inferBlockAlignment(para, bg) {
+  if (!para.box || !selection) return "left";
+  const box = para.box;
+  const y0 = clamp(Math.floor(box.y), 0, natH - 1);
+  const y1 = clamp(Math.ceil(box.y + box.height), y0 + 1, natH);
+  const sb = selectionBounds();
+  const selL = sb.x0;
+  const selR = sb.x1;
+  const inkL = clamp(Math.floor(box.x), selL, selR);
+  const inkR = clamp(Math.ceil(box.x + box.width), inkL, selR);
+  // Skip a couple of pixels next to the tight ink box: faint glyph
+  // antialiasing sits just outside it and must not count as a container edge.
+  const scanL1 = Math.max(selL, inkL - 2);
+  const scanR0 = Math.min(selR, inkR + 2);
+  let leftStop = null;
+  let rightStop = null;
+  try {
+    if (scanL1 > selL) {
+      const model = columnBgModel(selL, scanL1, y0, y1, null, bg);
+      const strip = readStrip(selL, y0, scanL1 - selL, y1 - y0);
+      if (strip) {
+        for (let x = scanL1 - 1; x >= selL; x--) {
+          if (colHasContent(strip, x, y0, y1, model, bg)) {
+            leftStop = x + 1;
+            break;
+          }
+        }
+      }
+    }
+    if (scanR0 < selR) {
+      const model = columnBgModel(scanR0, selR, y0, y1, null, bg);
+      const strip = readStrip(scanR0, y0, selR - scanR0, y1 - y0);
+      if (strip) {
+        for (let x = scanR0; x < selR; x++) {
+          if (colHasContent(strip, x, y0, y1, model, bg)) {
+            rightStop = x;
+            break;
+          }
+        }
+      }
+    }
+  } catch {
+    return "left";
+  }
+  const px = para.fontPx || 14;
+  let leftMargin;
+  let rightMargin;
+  if (leftStop == null && rightStop == null) {
+    // 两侧都没有内容：选区边缘就是容器边界。
+    leftMargin = inkL - selL;
+    rightMargin = selR - inkR;
+  } else if (leftStop != null && rightStop != null) {
+    leftMargin = inkL - leftStop;
+    rightMargin = rightStop - inkR;
+  } else if (leftStop != null) {
+    // 左侧有真实内容、右侧空白到选区边缘：右侧边缘可视为容器边界。
+    leftMargin = inkL - leftStop;
+    rightMargin = selR - inkR;
+  } else {
+    // 左侧空白到选区边缘、右侧有内容：不能把选区左边缘当作容器左边界。
+    return "left";
+  }
+  const maxMargin = Math.max(leftMargin, rightMargin);
+  if (maxMargin < px * 1.5) return "left";
+  if (
+    leftMargin >= px * 0.5 &&
+    rightMargin >= px * 0.5 &&
+    Math.abs(leftMargin - rightMargin) <= Math.max(4, maxMargin * 0.3)
+  ) {
+    return "center";
+  }
+  if (leftMargin > rightMargin * 2.5 && leftMargin >= px * 2) return "right";
+  return "left";
+}
+
+/* 局部背景是否高纹理（横/竖条纹、棋盘格、噪点）：在 box 外 6px 环带里统计
+ * 相邻像素差，排除其他文字墨迹框。照片噪声（±7）相邻差约 4.7/通道，低于阈值；
+ * 条纹/棋盘/噪点背景明显高于阈值。 */
+function backgroundIsTextured(box, allInk) {
+  const sb = selectionBounds();
+  const bx0 = clamp(Math.floor(box.x), sb.x0, sb.x1);
+  const bx1 = clamp(Math.ceil(box.x + box.width), bx0, sb.x1);
+  const by0 = clamp(Math.floor(box.y), sb.y0, sb.y1);
+  const by1 = clamp(Math.ceil(box.y + box.height), by0, sb.y1);
+  const R = 6;
+  const x0 = clamp(bx0 - R, sb.x0, sb.x1);
+  const x1 = clamp(bx1 + R, x0, sb.x1);
+  const y0 = clamp(by0 - R, sb.y0, sb.y1);
+  const y1 = clamp(by1 + R, y0, sb.y1);
+  const w = x1 - x0;
+  const h = y1 - y0;
+  if (w < 4 || h < 4) return false;
+  const strip = readStrip(x0, y0, w, h);
+  if (!strip) return false;
+  const valid = new Uint8Array(w * h);
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      const ax = x0 + x;
+      const ay = y0 + y;
+      // skip the box interior and any text ink box (expanded by 1px)
+      if (ax >= bx0 - 1 && ax < bx1 + 1 && ay >= by0 - 1 && ay < by1 + 1) continue;
+      let ink = false;
+      if (allInk) {
+        for (const o of allInk) {
+          const ow = o.w != null ? o.w : o.width;
+          const oh = o.h != null ? o.h : o.height;
+          if (ax >= o.x - 1 && ax < o.x + ow + 1 && ay >= o.y - 1 && ay < o.y + oh + 1) {
+            ink = true;
+            break;
+          }
+        }
+      }
+      if (!ink) valid[y * w + x] = 1;
+    }
+  }
+  let sumH = 0;
+  let cntH = 0;
+  let sumV = 0;
+  let cntV = 0;
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      const i = y * w + x;
+      if (!valid[i]) continue;
+      const a = stripPx(strip, x0 + x, y0 + y);
+      if (x + 1 < w && valid[i + 1]) {
+        const b = stripPx(strip, x0 + x + 1, y0 + y);
+        sumH += Math.abs(a[0] - b[0]) + Math.abs(a[1] - b[1]) + Math.abs(a[2] - b[2]);
+        cntH++;
+      }
+      if (y + 1 < h && valid[i + w]) {
+        const b = stripPx(strip, x0 + x, y0 + y + 1);
+        sumV += Math.abs(a[0] - b[0]) + Math.abs(a[1] - b[1]) + Math.abs(a[2] - b[2]);
+        cntV++;
+      }
+    }
+  }
+  const meanH = cntH >= 12 ? sumH / cntH : 0;
+  const meanV = cntV >= 12 ? sumV / cntV : 0;
+  return meanH > 27 || meanV > 27;
+}
+
+/* OCR 框外 6px 环带采样：判断是否高纹理背景，并收集背景色板（排除框内和
+ * 其他 OCR 框）。色板供 analyzeRegion 在高纹理背景上区分墨迹与背景花纹。 */
+function ringTextureAndPalette(box, otherBoxes) {
+  const bx0 = clamp(Math.floor(box.x), 0, natW);
+  const by0 = clamp(Math.floor(box.y), 0, natH);
+  const bx1 = clamp(Math.ceil(box.x + box.width), bx0, natW);
+  const by1 = clamp(Math.ceil(box.y + box.height), by0, natH);
+  const R = 6;
+  const x0 = clamp(bx0 - R, 0, natW);
+  const y0 = clamp(by0 - R, 0, natH);
+  const x1 = clamp(bx1 + R, x0, natW);
+  const y1 = clamp(by1 + R, y0, natH);
+  const w = x1 - x0;
+  const h = y1 - y0;
+  if (w < 4 || h < 4) return { textured: false, palette: null };
+  let data;
+  try {
+    data = sctx.getImageData(x0, y0, w, h).data;
+  } catch {
+    return { textured: false, palette: null };
+  }
+  const valid = new Uint8Array(w * h);
+  valid.fill(1);
+  // 排除框内与邻框（±1）像素：按矩形标记，避免对每个环带像素遍历全部邻框。
+  const excludeRect = (ax0, ay0, ax1, ay1) => {
+    const ex0 = clamp(ax0 - x0, 0, w);
+    const ey0 = clamp(ay0 - y0, 0, h);
+    const ex1 = clamp(ax1 - x0, ex0, w);
+    const ey1 = clamp(ay1 - y0, ey0, h);
+    for (let y = ey0; y < ey1; y++) {
+      const row = y * w;
+      for (let x = ex0; x < ex1; x++) valid[row + x] = 0;
+    }
+  };
+  excludeRect(bx0 - 1, by0 - 1, bx1 + 1, by1 + 1);
+  if (otherBoxes) {
+    for (const o of otherBoxes) {
+      if (!o) continue;
+      excludeRect(o.x - 1, o.y - 1, o.x + o.width + 1, o.y + o.height + 1);
+    }
+  }
+  let sumH = 0;
+  let cntH = 0;
+  let sumV = 0;
+  let cntV = 0;
+  for (let y = 0; y < h; y++) {
+    const row = y * w;
+    for (let x = 0; x < w; x++) {
+      const i = row + x;
+      if (!valid[i]) continue;
+      const p = i * 4;
+      if (x + 1 < w && valid[i + 1]) {
+        const q = (i + 1) * 4;
+        sumH += Math.abs(data[p] - data[q]) + Math.abs(data[p + 1] - data[q + 1]) + Math.abs(data[p + 2] - data[q + 2]);
+        cntH++;
+      }
+      if (y + 1 < h && valid[i + w]) {
+        const q = (i + w) * 4;
+        sumV += Math.abs(data[p] - data[q]) + Math.abs(data[p + 1] - data[q + 1]) + Math.abs(data[p + 2] - data[q + 2]);
+        cntV++;
+      }
+    }
+  }
+  const meanH = cntH >= 12 ? sumH / cntH : 0;
+  const meanV = cntV >= 12 ? sumV / cntV : 0;
+  const textured = meanH > 27 || meanV > 27;
+  if (!textured) return { textured, palette: null };
+  // 只有确认是高纹理背景才收集色板，纯色/渐变背景省去逐像素数组分配。
+  const colors = [];
+  for (let i = 0; i < w * h; i++) {
+    if (!valid[i]) continue;
+    const p = i * 4;
+    colors.push([data[p], data[p + 1], data[p + 2]]);
+  }
+  if (colors.length === 0) return { textured, palette: null };
+  const MAXP = 2048;
+  let palette = colors;
+  if (colors.length > MAXP) {
+    palette = [];
+    for (let i = 0; i < MAXP; i++) palette.push(colors[Math.floor((i * colors.length) / MAXP)]);
+  }
+  return { textured: true, palette };
+}
+
+function boxOverlapsInk(x0, y0, x1, y1, allInk) {
+  if (!allInk) return false;
+  for (const o of allInk) {
+    const ow = o.w != null ? o.w : o.width;
+    const oh = o.h != null ? o.h : o.height;
+    if (x0 < o.x + ow + 1 && x1 > o.x - 1 && y0 < o.y + oh + 1 && y1 > o.y - 1) return true;
+  }
+  return false;
+}
+
+/* 在 allInk 之外寻找一个偏移 (dx, dy)，使平移后的源区域与目标区域周围 6px
+ * 环带最吻合（周期纹理/条纹可精确吻合；照片噪声取最接近的邻域纹理）。
+ * 返回 { dx, dy, score } 或 null。 */
+function findCopyOffset(x0, y0, x1, y1, allInk) {
+  const w = x1 - x0;
+  const h = y1 - y0;
+  if (w <= 0 || h <= 0) return null;
+  const R = 6;
+  const ux0 = clamp(x0 - R, 0, natW);
+  const uy0 = clamp(y0 - R, 0, natH);
+  const ux1 = clamp(x1 + R, ux0 + 1, natW);
+  const uy1 = clamp(y1 + R, uy0 + 1, natH);
+  const ringX = [];
+  const ringY = [];
+  for (let y = uy0; y < uy1; y++) {
+    for (let x = ux0; x < ux1; x++) {
+      if (x >= x0 - 1 && x < x1 + 1 && y >= y0 - 1 && y < y1 + 1) continue;
+      if (boxOverlapsInk(x, y, x + 1, y + 1, allInk)) continue;
+      ringX.push(x);
+      ringY.push(y);
+    }
+  }
+  const ringN = ringX.length;
+  if (ringN < 16) return null;
+  const M = 40 + Math.max(w, h) + R;
+  const gx0 = clamp(x0 - M, 0, natW);
+  const gy0 = clamp(y0 - M, 0, natH);
+  const gx1 = clamp(x1 + M, gx0 + 1, natW);
+  const gy1 = clamp(y1 + M, gy0 + 1, natH);
+  const gw = gx1 - gx0;
+  const gh = gy1 - gy0;
+  const strip = readStrip(gx0, gy0, gw, gh);
+  if (!strip) return null;
+  const data = strip.data;
+  const px = (x, y) => ((y - gy0) * gw + (x - gx0)) * 4;
+  let best = null;
+  const tryOffset = (dx, dy) => {
+    const sx0 = x0 + dx;
+    const sy0 = y0 + dy;
+    if (sx0 < gx0 || sy0 < gy0 || sx0 + w > gx1 || sy0 + h > gy1) return;
+    if (ringX[0] + dx < gx0 || ringX[0] + dx >= gx1) return;
+    if (ringY[0] + dy < gy0 || ringY[0] + dy >= gy1) return;
+    if (boxOverlapsInk(sx0, sy0, sx0 + w, sy0 + h, allInk)) return;
+    let sum = 0;
+    let sr = 0;
+    let sg = 0;
+    let sb = 0;
+    for (let i = 0; i < ringN; i++) {
+      const rx = ringX[i];
+      const ry = ringY[i];
+      const sx = rx + dx;
+      const sy = ry + dy;
+      if (sx < gx0 || sx >= gx1 || sy < gy0 || sy >= gy1) return;
+      const bi = px(rx, ry);
+      const si = px(sx, sy);
+      const dr = data[bi] - data[si];
+      const dg = data[bi + 1] - data[si + 1];
+      const db = data[bi + 2] - data[si + 2];
+      sum += Math.abs(dr) + Math.abs(dg) + Math.abs(db);
+      sr += dr;
+      sg += dg;
+      sb += db;
+    }
+    const score = sum / ringN;
+    if (!best || score < best.score - 1e-6) {
+      best = { dx, dy, score, dr: sr / ringN, dg: sg / ringN, db: sb / ringN };
+    }
+  };
+  for (let p = 2; p <= 40; p++) {
+    tryOffset(0, h + p);
+    tryOffset(0, -(h + p));
+    tryOffset(w + p, 0);
+    tryOffset(-(w + p), 0);
+    if (best && best.score < 3) break;
+  }
+  return best;
+}
+
+/* 纹理感知擦除补丁：用邻近同纹理像素填充。
+ * - 高纹理背景（analysis.textured）：整块墨迹框 ±1 复制，避免平滑重建抹掉花纹/噪点；
+ * - 照片等低对比噪声背景：只重绘 eraseMask 附近 1px，并用环带平均色差校正渐变。 */
+function buildCopyPatch(analysis, regionX, regionY, allInk) {
+  if (!analysis) return null;
+  const eb = analysis.eraseInk || analysis.ink;
+  const em = analysis.eraseMask || analysis.mask;
+  if (!eb || !em) return null;
+  const W = analysis.width;
+  const H = analysis.height;
+  const full = !!analysis.textured;
+  let x0;
+  let y0;
+  let x1;
+  let y1;
+  if (full) {
+    x0 = clamp(Math.floor(regionX + eb.x - 1), regionX, regionX + W);
+    y0 = clamp(Math.floor(regionY + eb.y - 1), regionY, regionY + H);
+    x1 = clamp(Math.ceil(regionX + eb.x + eb.width + 1), x0, regionX + W);
+    y1 = clamp(Math.ceil(regionY + eb.y + eb.height + 1), y0, regionY + H);
+  } else {
+    x0 = clamp(Math.floor(regionX + eb.x - 1), 0, natW);
+    y0 = clamp(Math.floor(regionY + eb.y - 1), 0, natH);
+    x1 = clamp(Math.ceil(regionX + eb.x + eb.width + 1), x0, natW);
+    y1 = clamp(Math.ceil(regionY + eb.y + eb.height + 1), y0, natH);
+  }
+  if (x1 <= x0 || y1 <= y0) return null;
+  const off = findCopyOffset(x0, y0, x1, y1, allInk);
+  if (!off) return null;
+  const w = x1 - x0;
+  const h = y1 - y0;
+  const src = readStrip(x0 + off.dx, y0 + off.dy, w, h);
+  if (!src) return null;
+  const out = new Uint8ClampedArray(w * h * 4);
+  const useDelta = !analysis.textured && analysis.bgRms > 1.5 && analysis.bgRms <= 12;
+  const dR = useDelta ? clamp(off.dr || 0, -48, 48) : 0;
+  const dG = useDelta ? clamp(off.dg || 0, -48, 48) : 0;
+  const dB = useDelta ? clamp(off.db || 0, -48, 48) : 0;
+  const rad = 1;
+  const maskAt = (rx, ry) => rx >= 0 && rx < W && ry >= 0 && ry < H && em[ry * W + rx];
+  let covered = 0;
+  for (let y = y0; y < y1; y++) {
+    for (let x = x0; x < x1; x++) {
+      if (!full) {
+        let hit = false;
+        for (let dy = -rad; dy <= rad && !hit; dy++) {
+          for (let dx = -rad; dx <= rad; dx++) {
+            if (maskAt(x + dx - regionX, y + dy - regionY)) {
+              hit = true;
+              break;
+            }
+          }
+        }
+        if (!hit) continue;
+      }
+      const si = ((y + off.dy - src.y) * src.w + (x + off.dx - src.x)) * 4;
+      const oi = ((y - y0) * w + (x - x0)) * 4;
+      out[oi] = src.data[si] + dR;
+      out[oi + 1] = src.data[si + 1] + dG;
+      out[oi + 2] = src.data[si + 2] + dB;
+      out[oi + 3] = 255;
+      covered++;
+    }
+  }
+  if (!covered) return null;
+  return { x: x0, y: y0, width: w, height: h, data: out };
+}
+
+/* 没有分析结果时的兜底擦除：整块矩形从邻近同纹理区域拷贝填充。 */
+function buildRectCopyPatch(x0, y0, x1, y1, allInk) {
+  const rx0 = clamp(Math.floor(x0), 0, natW);
+  const ry0 = clamp(Math.floor(y0), 0, natH);
+  const rx1 = clamp(Math.ceil(x1), rx0, natW);
+  const ry1 = clamp(Math.ceil(y1), ry0, natH);
+  if (rx1 <= rx0 || ry1 <= ry0) return null;
+  const off = findCopyOffset(rx0, ry0, rx1, ry1, allInk);
+  if (!off) return null;
+  const src = readStrip(rx0 + off.dx, ry0 + off.dy, rx1 - rx0, ry1 - ry0);
+  if (!src) return null;
+  const out = new Uint8ClampedArray((rx1 - rx0) * (ry1 - ry0) * 4);
+  for (let i = 0; i < out.length; i += 4) {
+    out[i] = src.data[i];
+    out[i + 1] = src.data[i + 1];
+    out[i + 2] = src.data[i + 2];
+    out[i + 3] = 255;
+  }
+  return { x: rx0, y: ry0, width: rx1 - rx0, height: ry1 - ry0, data: out };
+}
+
+/* 紧行距（pad=0）相邻行的墨迹框可能重叠 1px：本行字形的下伸部会落进邻行框，
+ * 邻行字形顶部也会落进本行框。按邻行整行裁剪会在译文下方/上方留下残影，直接
+ * 擦除又会破坏邻行原文。这里只保护重叠带里确实属于邻行的像素：以邻行
+ * eraseMask 定位墨迹，再按竖直连通性判断——能连到邻行重叠带之外的墨迹，或
+ * 无法证明属于本行重叠带之外墨迹的像素归邻行（保护）；明确只与本行墨迹相连
+ * 的像素（如本行落进邻行框的下伸部）不保护，照常由本行擦除。 */
+function neighborProtectMask(row, allRows) {
+  const a = row.analysis;
+  if (!a) return null;
+  const rInk = row.inkBox;
+  const rx0 = row.regionX;
+  const ry0 = row.regionY;
+  const rInkX1 = rInk.x + rInk.w;
+  const rInkY1 = rInk.y + rInk.h;
+  const rMask = a.mask || a.eraseMask;
+  if (!rMask) return null;
+  const connectsThrough = (mask, ox, oy, w, h, x, y, dir, boundary) => {
+    const at = (yy) => {
+      const mx = x - ox;
+      const my = yy - oy;
+      if (mx < 0 || my < 0 || mx >= w || my >= h) return false;
+      return !!mask[my * w + mx];
+    };
+    let yy = y;
+    if (!at(yy)) {
+      const yy2 = yy + dir;
+      if (at(yy2)) yy = yy2;
+      else return false;
+    }
+    if (dir < 0) {
+      while (yy >= boundary) {
+        if (!at(yy)) return false;
+        yy--;
+      }
+    } else {
+      while (yy < boundary) {
+        if (!at(yy)) return false;
+        yy++;
+      }
+    }
+    return at(yy);
+  };
+  let protect = null;
+  for (const o of allRows) {
+    if (o === row || !o.analysis || !o.inkBox) continue;
+    const oInk = o.inkBox;
+    const oInkX1 = oInk.x + oInk.w;
+    const oInkY1 = oInk.y + oInk.h;
+    const oy0 = Math.max(rInk.y, oInk.y);
+    const oy1 = Math.min(rInkY1, oInkY1);
+    if (oy1 <= oy0) continue;
+    if (oInkX1 + 2 <= rInk.x || oInk.x - 2 >= rInkX1) continue;
+    const oa = o.analysis;
+    const oem = oa.eraseMask || oa.mask;
+    const om = oa.mask || oa.eraseMask;
+    if (!oem || !om) continue;
+    const upper = oInkY1 <= rInkY1;
+    const x0 = Math.max(rx0, oInk.x - 2, rInk.x - 2);
+    const x1 = Math.min(rx0 + a.width, oInkX1 + 2, rInkX1 + 2);
+    const y0 = Math.max(ry0, oy0);
+    const y1 = Math.min(ry0 + a.height, oy1);
+        const ownsAt = (x, y) => {
+          const n = connectsThrough(
+            om,
+            o.regionX,
+            o.regionY,
+            oa.width,
+            oa.height,
+            x,
+            y,
+            upper ? -1 : 1,
+            upper ? rInk.y : rInkY1,
+          );
+          const c = connectsThrough(
+            rMask,
+            rx0,
+            ry0,
+            a.width,
+            a.height,
+            x,
+            y,
+            upper ? 1 : -1,
+            upper ? oy1 : oy0,
+          );
+          return { n, c };
+        };
+        const inMask = (mask, ox, oy, mw, mh, x, y) => {
+          const mx = x - ox;
+          const my = y - oy;
+          if (mx < 0 || my < 0 || mx >= mw || my >= mh) return false;
+          return !!mask[my * mw + mx];
+        };
+        for (let y = y0; y < y1; y++) {
+          for (let x = x0; x < x1; x++) {
+            const omx = x - o.regionX;
+            const omy = y - o.regionY;
+            if (omx < 0 || omy < 0 || omx >= oa.width || omy >= oa.height) continue;
+            if (!oem[omy * oa.width + omx]) continue;
+            const own = ownsAt(x, y);
+            let nOwned = own.n;
+            let cOwned = own.c;
+            if (!nOwned && !cOwned) {
+              // 抗锯齿淡边像素自身不满足连通条件：跟随相邻墨迹像素的归属。
+              for (const [nx, ny] of [
+                [x - 1, y],
+                [x + 1, y],
+                [x, y - 1],
+                [x, y + 1],
+              ]) {
+                if (ny < oy0 || ny >= oy1) continue;
+                const inkN = inMask(om, o.regionX, o.regionY, oa.width, oa.height, nx, ny);
+                const inkC = inMask(rMask, rx0, ry0, a.width, a.height, nx, ny);
+                if (!inkN && !inkC) continue;
+                const o2 = ownsAt(nx, ny);
+                if (o2.n && !o2.c) {
+                  nOwned = true;
+                  break;
+                }
+                if (o2.c && !o2.n) {
+                  cOwned = true;
+                  break;
+                }
+              }
+            }
+            // 明确属于本行（不连邻行、只连本行重叠带外墨迹）→ 不保护；其余归邻行保护。
+            if (!nOwned && cOwned) continue;
+            if (!protect) protect = new Uint8Array(a.width * a.height);
+            const cx = x - rx0;
+            const cy = y - ry0;
+            if (cx >= 0 && cy >= 0 && cx < a.width && cy < a.height) protect[cy * a.width + cx] = 1;
+          }
+        }
+  }
+  return protect;
 }
 
 /* 把译文绘制到 trans 画布（原图像素坐标）。
@@ -2367,224 +3829,433 @@ function finishPara(cur) {
 function buildTransLayer(paragraphs, translations, skipped = []) {
   transLayer = { paragraphs: [] };
   tctx.clearRect(0, 0, natW, natH);
-  const sctxData = sctx;
+  if (!selection) return;
+  const selL = selection.x;
+  const selR = selection.x + selection.w;
+  const selB = selection.y + selection.h;
+  const occupied = [];
+  const patches = [];
+  const fills = [];
+  const texts = [];
+
+  // 混排行的每个片段都在自己的切片内局部翻译；跳过的片段保持原像素和原字体，
+  // 不再整行擦除重排（否则会把 skipped 的目标语言片段一起抹掉）。
+  const jobs = [];
   for (let i = 0; i < paragraphs.length; i++) {
-    const para = paragraphs[i];
     if (skipped[i]) continue;
+    const para = paragraphs[i];
     const text = translations[i] != null ? String(translations[i]) : "";
     if (text.trim() === "" || text.trim() === para.text.trim()) continue;
-    const box = {
-      x: Math.round(para.box.x),
-      y: Math.round(para.box.y),
-      width: Math.max(1, Math.round(para.box.width)),
-      height: Math.max(1, Math.round(para.box.height)),
-    };
-    const colors = sampleBoxColors(sctxData, box);
-    paintParagraph(para, box, text, colors);
-    transLayer.paragraphs.push({ box, text });
+    jobs.push({ para, text, sortY: para.sortY != null ? para.sortY : para.box.y });
   }
-}
+  jobs.sort((a, b) => a.sortY - b.sortY || a.para.box.x - b.para.box.x);
 
-/* 采样框外缘一圈 + 框内，得到背景色与文字色。 */
-function sampleBoxColors(ctx, box) {
-  const pad = 2;
-  const x0 = clamp(box.x - pad, 0, natW - 1);
-  const y0 = clamp(box.y - pad, 0, natH - 1);
-  const x1 = clamp(box.x + box.width + pad, 1, natW);
-  const y1 = clamp(box.y + box.height + pad, 1, natH);
-  const w = Math.max(1, x1 - x0);
-  const h = Math.max(1, y1 - y0);
-  let data;
-  try {
-    data = ctx.getImageData(x0, y0, w, h).data;
-  } catch {
-    return { bg: [255, 255, 255], fg: [0, 0, 0] };
-  }
-  // 外缘一圈像素做背景中位数。
-  const edge = [];
-  const push = (px, py) => {
-    const idx = (py * w + px) * 4;
-    edge.push([data[idx], data[idx + 1], data[idx + 2]]);
-  };
-  for (let px = 0; px < w; px++) {
-    push(px, 0);
-    push(px, h - 1);
-  }
-  for (let py = 0; py < h; py++) {
-    push(0, py);
-    push(w - 1, py);
-  }
-  const bg = medianColor(edge);
-  // 框内与背景差异最大的像素作为文字色。
-  let best = null, bestDist = -1;
-  const step = Math.max(1, Math.floor((w * h) / 4000));
-  for (let p = 0; p < w * h; p += step) {
-    const idx = p * 4;
-    const c = [data[idx], data[idx + 1], data[idx + 2]];
-    const d = colorDist(c, bg);
-    if (d > bestDist) { bestDist = d; best = c; }
-  }
-  // 若差异过小则按背景亮度选黑/白。
-  let fg;
-  if (!best || bestDist < 40) {
-    const lum = 0.299 * bg[0] + 0.587 * bg[1] + 0.114 * bg[2];
-    fg = lum > 140 ? [20, 20, 20] : [245, 245, 245];
-  } else {
-    fg = best;
-  }
-  return { bg, fg };
-}
-
-function medianColor(list) {
-  if (list.length === 0) return [255, 255, 255];
-  const r = list.map((c) => c[0]).sort((a, b) => a - b);
-  const g = list.map((c) => c[1]).sort((a, b) => a - b);
-  const b = list.map((c) => c[2]).sort((a, b) => a - b);
-  const m = Math.floor(list.length / 2);
-  return [r[m], g[m], b[m]];
-}
-
-function colorDist(a, b) {
-  return Math.abs(a[0] - b[0]) + Math.abs(a[1] - b[1]) + Math.abs(a[2] - b[2]);
-}
-
-function rgb(c) {
-  return `rgb(${c[0]},${c[1]},${c[2]})`;
-}
-
-/* 在段落框内绘制译文：
- * - 先按每个原文行的行框填背景色；
- * - 从框顶开始，用原文平均行距作为译文行距，第一行译文与第一行原文对齐；
- * - 起始字号 ≈ 原文平均行高 × 0.78，排不下再缩小，但不小于原文行高的 0.6 倍：
- *   宁可多占一两行，也不要把译文缩成明显小于原文的小字。 */
-function paintParagraph(para, box, text, colors) {
-  tctx.save();
-
-  // 1) 背景：逐个原文行填，只外扩 1px，避免盖住旁边保留的中文。
-  tctx.fillStyle = rgb(colors.bg);
-  const rows = para.rows && para.rows.length ? para.rows : [{ x: box.x, y: box.y, w: box.width, h: box.height }];
-  for (const r of rows) {
-    tctx.fillRect(r.x - 1, r.y - 2, r.w + 2, r.h + 4);
-  }
-
-  // 单行短片段（例如中英混排里的一个英文单词）的译文通常比原文宽：
-  // 不换行，按原文宽度缩小字号，实在放不下才略微超出。
-  const singleRow = rows.length === 1;
-  const availW = box.width - (singleRow ? 0 : 2);
-  const firstRowH = rows[0].h;
-  const rowH = para.lineH || firstRowH;
-  const lineStep = para.lineStep || firstRowH;
-  const startFont = Math.max(10, Math.round(rowH * 0.78));
-  const minFont = Math.max(10, Math.round(rowH * 0.6));
-
-  // 从起始字号往下找：能把译文排进（段落框高 + 一个行距）的最大字号；
-  // 到下限仍放不下，就用下限字号，让多出来的行继续往下画。
-  let chosen = null;
-  for (let font = startFont; font >= minFont; font--) {
-    const step = Math.max(lineStep, font * 1.15);
-    const lines = wrapText(text, availW, font);
-    const totalH = (lines.length - 1) * step + font * 1.2;
-    if (totalH <= box.height + step || font === minFont) {
-      chosen = { font, step, lines };
-      break;
+  // Every original ink box (including skipped paragraphs) acts as an obstacle:
+  // background patches may not grow into a neighbouring line's glyphs.
+  const allInk = [];
+  const allRows = [];
+  for (const p of paragraphs) {
+    for (const r of p.rows || []) {
+      allInk.push(r.inkBox);
+      allRows.push(r);
     }
   }
-  if (!chosen) {
-    const lines = wrapText(text, availW, minFont);
-    chosen = { font: minFont, step: Math.max(lineStep, minFont * 1.15), lines };
-  }
-  if (singleRow && chosen.lines.length > 1) {
-    // 单行：改成一行显示，字号按宽度缩小（不低于 9px）。
-    tctx.save();
-    let font = startFont;
-    tctx.font = `${font}px "Microsoft YaHei","Segoe UI",sans-serif`;
-    const w = tctx.measureText(text).width;
-    if (w > availW) font = Math.max(9, Math.floor((font * availW) / w));
-    tctx.restore();
-    chosen = { font, step: lineStep, lines: [text] };
-  }
 
-  // 2) 文字比原文宽、或行数多于原文时，补填多出的背景。
-  tctx.save();
-  tctx.font = `${chosen.font}px "Microsoft YaHei","Segoe UI",sans-serif`;
-  const textW = chosen.lines.reduce((m, ln) => Math.max(m, tctx.measureText(ln).width), 0);
-  tctx.restore();
-  if (textW > box.width) {
-    tctx.fillStyle = rgb(colors.bg);
-    tctx.fillRect(box.x + box.width, box.y - 2, textW - box.width + 2, rows[0].h + 4);
-  }
-  const need = (chosen.lines.length - 1) * chosen.step + chosen.font * 1.2;
-  const covered = box.height;
-  if (need > covered) {
-    tctx.fillStyle = rgb(colors.bg);
-    tctx.fillRect(box.x - 1, box.y + covered - 2, box.width + 2, need - covered + 4);
-  }
+  // 额外行的行距用所选字号（约 1.35 倍行高），与原文行距无关。
+  const extraStepOf = (font) => Math.max(1, Math.round(font * 1.35));
 
-  // 3) 文字。单行时在原文行框里垂直居中，和旁边保留的中文对齐。
-  tctx.fillStyle = rgb(colors.fg);
-  tctx.textBaseline = singleRow ? "middle" : "top";
-  tctx.font = `${chosen.font}px "Microsoft YaHei","Segoe UI",sans-serif`;
-  let y = singleRow ? rows[0].y + rows[0].h / 2 : box.y;
-  for (const ln of chosen.lines) {
-    tctx.fillText(ln, box.x, y);
-    y += chosen.step;
-  }
-  tctx.restore();
-}
+  for (const job of jobs) {
+    const para = job.para;
+    let text = job.text;
+    // Keep the original list marker if the translator dropped it.
+    const marker = /^\s*((?:[•·▪◦‣⁃●○■□◆◇※→]|(?:[-–—*+]|\d{1,3}[.)、]|[A-Za-z][.)])\s+))/.exec(para.text);
+    if (marker && !looksLikeListItem(text)) {
+      text = marker[1].trim() + " " + text.trim();
+    }
+    const rows = para.rows || [];
+    if (rows.length === 0) continue;
+    const paraBox = para.box;
+    const fontPx = para.fontPx || 14;
+    const weight = para.weight || 400;
+    const targetFamily = transFontFamily(text);
+    const firstAnalysis = rows[0].analysis;
+    const fg = firstAnalysis ? firstAnalysis.fg : [20, 20, 20];
+    const bg = firstAnalysis ? firstAnalysis.bgGlobal : [255, 255, 255];
+    const S = rows.length;
+    // Inline pieces of a mixed CJK/Latin line stay inside their own slice:
+    // never re-align them or grow into the neighbouring (kept) text.
+    const partial = !!para.partial;
+    const alignment = partial ? "left" : para.alignment || inferBlockAlignment(para, bg);
 
-/* 按字号对 text 自动换行；英文按词、中文按字，单个超宽 token 按字符断。 */
-function wrapText(text, maxW, font) {
-  tctx.save();
-  tctx.font = `${font}px "Microsoft YaHei","Segoe UI",sans-serif`;
-  const lines = [];
-  for (const rawLine of String(text).split("\n")) {
-    const tokens = tokenize(rawLine);
-    let cur = "";
-    for (const tk of tokens) {
-      const trial = cur + tk;
-      if (cur !== "" && tctx.measureText(trial).width > maxW) {
-        lines.push(cur);
-        cur = tk.replace(/^\s+/, "");
-      } else {
-        cur = trial;
-      }
-      // 单个 token 自身就超宽：按字符硬断。
-      if (tctx.measureText(cur).width > maxW && cur.length > 1) {
-        let chunk = "";
-        for (const ch of cur) {
-          if (chunk !== "" && tctx.measureText(chunk + ch).width > maxW) {
-            lines.push(chunk);
-            chunk = ch;
+    // 译文不得压到其他段落的原文墨迹或已绘制的译文。
+    const otherInk = allInk.filter((o) => !rows.some((r) => r.inkBox === o));
+
+    const texturedBg =
+      partial
+        ? false
+        : backgroundIsTextured(paraBox, allInk) || rows.some((r) => r.analysis && r.analysis.textured);
+    const selW = selR - selL;
+    // 扩展宽度上限：单行最多半屏，多行最多 62% 屏宽，避免把整段拉成整屏单行。
+    const capMax = Math.max(paraBox.width, selW * (S === 1 ? 0.5 : 0.62));
+    const capW =
+      S === 1
+        ? Math.min(capMax, Math.max(paraBox.width * 4, paraBox.width + fontPx * 16))
+        : Math.min(capMax, Math.max(paraBox.width * 2.2, paraBox.width + fontPx * 4));
+    const capExtra = Math.max(0, Math.floor(capW - paraBox.width));
+    const minFontPx = Math.max(6, fontPx * 0.8);
+    // 混排片段可读下限：低于此字号肉眼不可读，宁可保留原文也不硬缩。
+    const partialMinPx = Math.max(10, fontPx * 0.7);
+    const measure = (str, px) => measureTextWidth(str, px, weight, targetFamily);
+    let fitOrig = partial ? TL.fitSingleLine(text, paraBox.width, fontPx, partialMinPx, measure) : null;
+    let extraLeft = 0;
+    let extraRight = 0;
+    if (!partial || S === 1) {
+      const scanSide = (dir) => {
+        if (texturedBg) {
+          if (S !== 1) return 0;
+          return scanFreeColsGeometry(paraBox, dir, selL, selR, occupied, allInk, capExtra);
+        }
+        const free = scanFreeCols(paraBox, bg, dir, selL, selR, occupied, allInk);
+        return Math.min(free, capExtra);
+      };
+      if (partial) {
+        // 混排片段放不下原字号/可读下限时，左右两侧空隙都尝试扩展
+        // （scanFreeCols 不越过 otherInk/skipped 片段；碰撞由 collides 兜底）。
+        // 优先向右（不移动起点），只向左补足达到原字号所需的宽度，避免译文
+        // 无谓地漂到远处空白。
+        if (fitOrig.overflow || fitOrig.fontPx < fontPx - 0.01) {
+          // 预留 1px 间隙（与 collides 的 M=1 一致），避免贴到邻行墨迹被碰撞回退。
+          const l = Math.max(0, scanSide(-1) - 1);
+          const r = Math.max(0, scanSide(1) - 1);
+          const need = Math.max(0, Math.ceil(measure(text, fontPx) - paraBox.width));
+          const availR = Math.min(r, capExtra);
+          const availL = Math.min(l, Math.max(0, capExtra - availR));
+          if (availR + availL <= need) {
+            extraRight = availR;
+            extraLeft = availL;
           } else {
-            chunk += ch;
+            extraRight = Math.min(availR, need);
+            extraLeft = need - extraRight;
           }
         }
-        cur = chunk;
+      } else if (S === 1) {
+        // 单行块（如按钮文字）：两侧可用空间都纳入，一侧被容器边界限制时用另一侧
+        // 内边距补齐，避免译文被挤到远小于原字号或越出容器。
+        const l = scanSide(-1);
+        const r = scanSide(1);
+        if (alignment === "left") {
+          extraRight = r;
+          extraLeft = Math.min(l, Math.max(0, capExtra - extraRight));
+        } else if (alignment === "right") {
+          extraLeft = l;
+          extraRight = Math.min(r, Math.max(0, capExtra - extraLeft));
+        } else {
+          const sym = Math.min(l, r, Math.floor(capExtra / 2));
+          extraLeft = sym;
+          extraRight = sym;
+        }
+      } else if (alignment === "left") {
+        extraRight = scanSide(1);
+      } else if (alignment === "right") {
+        extraLeft = scanSide(-1);
+      } else {
+        const l = scanSide(-1);
+        const r = scanSide(1);
+        const sym = Math.min(l, r, Math.floor(capExtra / 2));
+        extraLeft = sym;
+        extraRight = sym;
       }
     }
-    lines.push(cur);
-  }
-  tctx.restore();
-  return lines.length ? lines : [""];
-}
+    const expandedBox = {
+      x: paraBox.x - extraLeft,
+      y: paraBox.y,
+      width: paraBox.width + extraLeft + extraRight,
+      height: paraBox.height,
+    };
+    const stepEst = extraStepOf(fontPx);
+    const freeBelowOrig = partial ? 0 : scanFreeRowsBelow(paraBox, bg, selB, occupied, allInk);
+    const maxExtraOrig = partial ? 0 : Math.floor(freeBelowOrig / stepEst);
+    // 单行源文永远保持单行：放不下就保留原文，绝不折成窄列多行。
+    // 多行段落优先原列宽；只有能在扩展后保持更大字号或减少行数时才横向扩展。
+    if (!partial) {
+      if (S === 1) {
+        fitOrig = TL.fitText(text, paraBox.width, 1, fontPx, minFontPx, measure);
+      } else {
+        fitOrig = TL.fitText(text, paraBox.width, S + maxExtraOrig, fontPx, minFontPx, measure);
+      }
+    }
+    let fit = fitOrig;
+    let freeBelow = freeBelowOrig;
+    let useExpanded = false;
+    const origFits = !fitOrig.overflow && fitOrig.fontPx === fontPx && fitOrig.lines.length <= S;
+    // 多行段落即使原列宽能放下，只要译文仍会折行，也尝试同字号减行扩展
+    // （消除窄列/孤字），上限由 capW 限制。
+    const canReduceLines = S > 1 && !fitOrig.overflow && fitOrig.lines.length > 1;
+    if ((!partial || S === 1) && expandedBox.width > paraBox.width + 0.5 && (!origFits || canReduceLines)) {
+      const freeBelowExp = scanFreeRowsBelow(expandedBox, bg, selB, occupied, allInk);
+      const maxExtraExp = Math.floor(freeBelowExp / stepEst);
+      const fitExp = partial
+        ? TL.fitSingleLine(text, expandedBox.width, fontPx, partialMinPx, measure)
+        : TL.fitText(
+            text,
+            expandedBox.width,
+            S === 1 ? 1 : S + maxExtraExp,
+            fontPx,
+            minFontPx,
+            measure,
+          );
+      let expBetter = false;
+      if (!fitExp.overflow) {
+        if (S === 1) {
+          // 单行块横向扩展：保持单行且字号更大/由溢出变可放下。
+          expBetter =
+            fitExp.lines.length === 1 &&
+            (fitOrig.overflow ||
+              fitExp.fontPx > fitOrig.fontPx ||
+              (fitExp.fontPx === fitOrig.fontPx && fitOrig.lines.length > 1));
+        } else if (fitOrig.overflow) {
+          expBetter = true;
+        } else {
+          // 同字号可换行时也允许扩展，只要行数确实减少（消除窄列/孤字）。
+          expBetter =
+            fitExp.fontPx > fitOrig.fontPx ||
+            (fitExp.fontPx === fitOrig.fontPx && fitExp.lines.length < fitOrig.lines.length);
+        }
+      }
+      if (expBetter) {
+        fit = fitExp;
+        freeBelow = freeBelowExp;
+        useExpanded = true;
+      }
+    }
 
-function tokenize(line) {
-  const tokens = [];
-  let buf = "";
-  for (const ch of line) {
-    if (isCjkChar(ch)) {
-      if (buf) { tokens.push(buf); buf = ""; }
-      tokens.push(ch);
-    } else if (ch === " ") {
-      buf += ch;
-      tokens.push(buf);
-      buf = "";
-    } else {
-      buf += ch;
+
+    const anchorXFor = (expanded) => {
+      const el = expanded ? extraLeft : 0;
+      const er = expanded ? extraRight : 0;
+      if (alignment === "center") return paraBox.x + paraBox.width / 2;
+      if (alignment === "right") return paraBox.x + paraBox.width + er;
+      return paraBox.x - el;
+    };
+    const layoutFor = (f, expanded) => {
+      const anchorX = anchorXFor(expanded);
+      const chosenFont = f.fontPx;
+      const lines = f.lines;
+      const lineMetrics = lines.map((ln) => measureInk(ln, chosenFont, weight, targetFamily));
+      const lineWidths = lineMetrics.map((m) => m.width);
+      // 左对齐时保留原文的悬挂缩进（列表续行/多行段落第 j 行的缩进）。
+      const indentTol = Math.max(2, fontPx * 0.35);
+      const lastRowX = rows.length > 1 ? rows[rows.length - 1].inkBox.x : paraBox.x;
+      const baseLeft = alignment === "left" && expanded ? paraBox.x - extraLeft : paraBox.x;
+      const leftX = (j) => {
+        const rx = j < rows.length ? rows[j].inkBox.x : lastRowX;
+        return rx > paraBox.x + indentTol ? rx : baseLeft;
+      };
+      const lineX = (j) => {
+        if (alignment === "center") return anchorX - lineWidths[j] / 2;
+        if (alignment === "right") return anchorX - lineWidths[j];
+        return leftX(j);
+      };
+      const extraStep = extraStepOf(chosenFont);
+      const baselineFor = (j) => {
+        if (j < rows.length) return rows[j].baselineY;
+        return rows[rows.length - 1].baselineY + (j - rows.length + 1) * extraStep;
+      };
+      let textLeft = Infinity;
+      let textRight = -Infinity;
+      let textTop = Infinity;
+      let textBottom = -Infinity;
+      for (let j = 0; j < lines.length; j++) {
+        const lx = lineX(j);
+        const by = baselineFor(j);
+        const lm = lineMetrics[j];
+        textLeft = Math.min(textLeft, lx);
+        textRight = Math.max(textRight, lx + lm.width);
+        textTop = Math.min(textTop, by - lm.ascent);
+        textBottom = Math.max(textBottom, by + lm.descent);
+      }
+      return {
+        chosenFont,
+        lines,
+        lineMetrics,
+        lineX,
+        baselineFor,
+        textLeft,
+        textRight,
+        textTop,
+        textBottom,
+        expanded,
+        bbox: { x: textLeft, y: textTop, width: textRight - textLeft, height: textBottom - textTop },
+      };
+    };
+    const collides = (bb) => {
+      const hit = (r) => {
+        const rw = r.w != null ? r.w : r.width;
+        const rh = r.h != null ? r.h : r.height;
+        // 1px 余量：译文与邻行/已绘制译文之间至少留出 1px 间隙。
+        const M = 1;
+        return (
+          bb.x < r.x + rw + M &&
+          bb.x + bb.width > r.x - M &&
+          bb.y < r.y + rh + M &&
+          bb.y + bb.height > r.y - M
+        );
+      };
+      for (const o of otherInk) if (hit(o)) return true;
+      for (const r of occupied) if (hit(r)) return true;
+      return false;
+    };
+    // 候选排版：先用最优方案；若压到邻行原文或已绘译文，回退到原列宽/原行数；
+    // 都放不下（或仍碰撞）就放弃覆盖、保留原文。
+    const candidates = [{ f: fit, exp: useExpanded, free: freeBelow }];
+    if (useExpanded) {
+      candidates.push({
+        f: partial ? fitOrig : TL.fitText(text, paraBox.width, S, fontPx, minFontPx, measure),
+        exp: false,
+        free: freeBelowOrig,
+      });
+    }
+    if (fit.lines.length > S) {
+      candidates.push({
+        f: TL.fitText(text, paraBox.width, S, fontPx, minFontPx, measure),
+        exp: false,
+        free: freeBelowOrig,
+      });
+    }
+    let chosen = null;
+    for (const c of candidates) {
+      if (!c.f || c.f.overflow) continue;
+      const lay = layoutFor(c.f, c.exp);
+      if (!collides(lay.bbox)) {
+        chosen = Object.assign(lay, { free: c.free });
+        break;
+      }
+    }
+    if (!chosen) continue;
+    if (!chosen.expanded) {
+      extraLeft = 0;
+      extraRight = 0;
+      expandedBox.x = paraBox.x;
+      expandedBox.width = paraBox.width;
+    }
+    freeBelow = chosen.free;
+    const chosenFont = chosen.chosenFont;
+    const lines = chosen.lines;
+    const lineMetrics = chosen.lineMetrics;
+    const lineX = chosen.lineX;
+    const baselineFor = chosen.baselineFor;
+    const textLeft = chosen.textLeft;
+    const textRight = chosen.textRight;
+    const textTop = chosen.textTop;
+    const textBottom = chosen.textBottom;
+
+    // 原文墨迹区擦除：光滑背景（纯色/渐变/深色）用局部多项式重建补丁；
+    // 纹理/噪点背景用同纹理邻近拷贝补丁（周期纹理可精确复原，照片噪声保留
+    // 颗粒）；纹理背景无法安全拷贝时放弃覆盖、保留原文。
+    let eraseFailed = false;
+    for (const row of rows) {
+      if (!row.analysis) {
+        const rectPatch = buildRectCopyPatch(
+          row.inkBox.x - 1,
+          row.inkBox.y - 1,
+          row.inkBox.x + row.inkBox.w + 1,
+          row.inkBox.y + row.inkBox.h + 1,
+          allInk,
+        );
+        if (rectPatch) patches.push(rectPatch);
+        else eraseFailed = true;
+        if (eraseFailed) break;
+        continue;
+      }
+      const a = row.analysis;
+      let patch = null;
+      if (a.textured || (a.bgRms || 0) > 2) {
+        patch = buildCopyPatch(a, row.regionX, row.regionY, allInk);
+        if (!patch && a.textured) {
+          eraseFailed = true;
+          break;
+        }
+      }
+      if (!patch) {
+        const rowInk = row.inkBox;
+        let clipY0 = rowInk.y - 1;
+        let clipY1 = rowInk.y + rowInk.h + 1;
+        for (const o of allInk) {
+          if (o === rowInk) continue;
+          const ow = o.w != null ? o.w : o.width;
+          const oh = o.h != null ? o.h : o.height;
+          if (o.x + ow <= rowInk.x || o.x >= rowInk.x + rowInk.w) continue;
+          // 邻行在上/下方：只裁到本行墨迹框边缘，重叠的像素行交给逐像素邻行
+          // 墨迹保护（neighborProtectMask），避免把本行字形整行裁掉留下残影。
+          if (o.y + oh <= rowInk.y + 1) clipY0 = Math.max(clipY0, Math.min(o.y + oh, rowInk.y));
+          else if (o.y >= rowInk.y + rowInk.h - 1) {
+            clipY1 = Math.min(clipY1, Math.max(o.y, rowInk.y + rowInk.h));
+          }
+        }
+        const p = TL.buildPatch(a, {
+          expandX: 1,
+          expandY: 1,
+          clipY0: clipY0 - row.regionY,
+          clipY1: clipY1 - row.regionY,
+          protect: neighborProtectMask(row, allRows),
+        });
+        if (p) {
+          patch = {
+            x: row.regionX + p.x,
+            y: row.regionY + p.y,
+            width: p.width,
+            height: p.height,
+            data: p.data,
+          };
+        }
+      }
+      if (patch) patches.push(patch);
+    }
+    if (eraseFailed) continue;
+
+    // 译文超出原文块的区域不补背景：trans 画布保持透明，原图背景（包括
+    // 渐变、照片、条纹、棋盘格）直接透出，避免重建误差和纹理被抹平。
+
+    // 3) 译文绘制命令。
+    for (let j = 0; j < lines.length; j++) {
+      texts.push({
+        text: lines[j],
+        x: lineX(j),
+        y: baselineFor(j),
+        font: fontSpec(weight, chosenFont, targetFamily),
+        color: TL.rgbString(fg),
+      });
+    }
+    occupied.push({
+      x: Math.min(paraBox.x, textLeft),
+      y: Math.min(paraBox.y, textTop),
+      width: Math.max(paraBox.x + paraBox.width, textRight) - Math.min(paraBox.x, textLeft),
+      height: Math.max(paraBox.y + paraBox.height, textBottom) - Math.min(paraBox.y, textTop),
+    });
+    transLayer.paragraphs.push({ box: paraBox, text });
+  }
+
+  tctx.save();
+  for (const f of fills) {
+    if (f.width <= 0 || f.height <= 0) continue;
+    tctx.fillStyle = f.color;
+    tctx.fillRect(f.x, f.y, f.width, f.height);
+  }
+  for (const p of patches) {
+    try {
+      tctx.putImageData(new ImageData(p.data, p.width, p.height), p.x, p.y);
+    } catch {
+      /* ignore */
     }
   }
-  if (buf) tokens.push(buf);
-  return tokens;
+  tctx.textBaseline = "alphabetic";
+  tctx.textAlign = "left";
+  for (const t of texts) {
+    tctx.font = t.font;
+    tctx.fillStyle = t.color;
+    tctx.fillText(t.text, t.x, t.y);
+  }
+  tctx.restore();
 }
 
 function positionTransUi() {
@@ -3311,10 +4982,23 @@ async function translatePanel() {
   btn.disabled = true;
   panelTargetSelect.disabled = true;
   btn.textContent = "翻译中…";
-  const target = transTargetLang;
   try {
-    const res = await api.translateBatch(paras.map((p) => p.text), target);
-    if (version !== selectionVersion || target !== transTargetLang) return;
+    let res = null;
+    let status = "ok";
+    let attempts = 0;
+    do {
+      if (version !== selectionVersion) return;
+      const reqTarget = transTargetLang;
+      res = await api.translateBatch(paras.map((p) => p.text), reqTarget);
+      if (version !== selectionVersion) return;
+      if (reqTarget !== transTargetLang) {
+        status = "retry";
+        attempts++;
+        continue;
+      }
+      status = "ok";
+    } while (status === "retry" && attempts < 8);
+    if (status === "retry") return;
     const translations = (res && res.translations) || [];
     const skipped = (res && res.skipped) || [];
     // 面板译文：已经是目标语言的段落原样列出，保持和原文一一对应。

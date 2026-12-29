@@ -21,9 +21,17 @@ interface OcrWorkerWarmupRequest {
 
 type OcrWorkerRequest = OcrWorkerRecognizeRequest | OcrWorkerWarmupRequest;
 
+interface OcrWorkerItem {
+  text: string;
+  box: { x: number; y: number; width: number; height: number };
+}
+
 interface OcrWorkerLine {
   text: string;
   box: { x: number; y: number; width: number; height: number };
+  // Per detected region inside the line (left-to-right). The overlay uses
+  // these exact boundaries when splitting mixed CJK/Latin lines.
+  items: OcrWorkerItem[];
 }
 
 interface OcrWorkerResponse {
@@ -145,6 +153,7 @@ function mergeLine(
   return {
     text,
     box: { x: left, y: top, width: right - left, height: bottom - top },
+    items: items.map((item) => ({ text: item.text, box: item.box })),
   };
 }
 
