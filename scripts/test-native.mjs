@@ -233,7 +233,12 @@ async function eyedropperSmoke() {
       if (waiter.match(message)) {
         waiters.splice(waiters.indexOf(waiter), 1);
         clearTimeout(waiter.timer);
+        // A message resolved through a waiter is consumed, not left in the
+        // backlog where the next next() call would see it again.
+        const index = events.indexOf(message);
+        if (index >= 0) events.splice(index, 1);
         waiter.resolve(message);
+        break;
       }
     }
   });
