@@ -6,8 +6,9 @@ import type { SearchMatch } from "./types";
  * similar quality of match. The original score remains the next tie-breaker.
  */
 export function relevanceBand(score: number): number {
-  if (score >= 2_000) return 6; // exact alias
-  if (score >= 1_600) return 5; // explicit shortcut / computed tool
+  if (score >= 2_000) return 7; // exact alias binding
+  if (score >= 1_600) return 6; // explicit shortcut / computed tool
+  if (score >= 1_300) return 5; // exact system command title or Start Menu alias
   if (score >= 1_200) return 4; // exact or otherwise very strong match
   if (score >= 900) return 3; // prefix / token match
   if (score >= 600) return 2; // substring / pinyin

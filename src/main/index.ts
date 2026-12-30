@@ -65,6 +65,7 @@ import {
 import { registerUpdater } from "./updater";
 import { diagLog } from "./diag-log";
 import { rendererSearchDiagnostic, SEARCH_VISIBLE_ROWS } from "../core/search-performance";
+import { scoreSystemCommand, type SystemCommand } from "../core/system-commands";
 import {
   initialLauncherGeometry,
   launcherAnimationFrame,
@@ -373,23 +374,6 @@ function readClipboardFileDropList(): Promise<string[]> {
       );
     });
   });
-}
-
-interface SystemCommand {
-  id: string;
-  title: string;
-  subtitle: string;
-  keywords: string[];
-  /**
-   * Start Menu app names that launch the same tool. When this command is shown,
-   * indexed apps with these names are hidden so the tool is not listed twice.
-   */
-  aliases?: string[];
-  iconSource?: string;
-  run?:
-    | { type: "exe"; target: string; args?: string[] }
-    | { type: "uri"; target: string }
-    | { type: "path"; target: string };
 }
 
 const system32 = (name: string): string =>
@@ -797,27 +781,6 @@ const SYSTEM_COMMANDS: SystemCommand[] = [
     run: { type: "uri", target: "ms-settings:storagesense" },
   },
 ];
-
-/** Score a system command against the query; -1 when it does not match. */
-function scoreSystemCommand(command: SystemCommand, query: string, lower: string): number {
-  // Aliases are the Start Menu names of the same tool, so they match too: the
-  // alias app is hidden in favour of this command, which must then still show.
-  const terms = [...command.keywords, ...(command.aliases ?? [])];
-  if (command.title === query) return 1_300;
-  if (terms.some((keyword) => keyword.toLowerCase() === lower)) return 1_250;
-  const keywordMatches = terms.some((keyword) => {
-    const normalized = keyword.toLowerCase();
-    // Chinese keywords can match anywhere; ASCII keywords only at the start so
-    // e.g. "block" does not surface the lock-screen command.
-    return /[^\x00-\x7f]/.test(keyword)
-      ? normalized.includes(lower)
-      : normalized.startsWith(lower);
-  });
-  if (command.title.toLowerCase().includes(lower) || keywordMatches) {
-    return 1_150;
-  }
-  return -1;
-}
 
 function systemMatch(command: SystemCommand, score: number): BuiltinMatch {
   return {

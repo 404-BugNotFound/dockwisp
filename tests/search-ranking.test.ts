@@ -53,6 +53,14 @@ test("no history preserves the default score ordering", () => {
   assert.deepEqual(ranked.map(({ id }) => id), ["higher", "lower"]);
 });
 
+test("an exact system command name stays above a keyword match with more usage", () => {
+  const ranked = rankSearchMatches(
+    [item("system:terminal", "终端（命令提示符）", 1_250), item("system:windows-terminal", "Windows 终端", 1_320)],
+    (id) => (id === "system:terminal" ? 220 : 0),
+  );
+  assert.deepEqual(ranked.map(({ id }) => id), ["system:windows-terminal", "system:terminal"]);
+});
+
 test("an alias result uses the original match id usage", () => {
   const alias = item("app:vscode", "VS Code", 2_600);
   const other = item("app:visual", "Visual Tool", 2_600);
