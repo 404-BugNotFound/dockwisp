@@ -1,6 +1,7 @@
 import { existsSync, watch, type FSWatcher } from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { hasSkippedScanDirectory } from "../core/app-scan";
 
 export interface AppIndexWatchRoot {
   path: string;
@@ -37,10 +38,24 @@ export function appIndexWatchRoots(): AppIndexWatchRoot[] {
  * often hold whole projects, so only launchable file types count there. In the
  * Start Menu an extensionless name is usually a program folder an uninstaller
  * removed in one step, so it counts too.
+ *
+ * `eventType` ("rename" for create/delete/rename, "change" for in-place
+ * modification) is optional for callers that only classify names. Content-only
+ * changes to binaries are ignored: the index stores names and paths, and on
+ * NTFS merely reading an executable (icon extraction, antivirus scans) can
+ * surface as a "change" event — treating those as index changes caused the
+ * whole desktop to be re-scanned over and over. Only editing a shortcut
+ * in place can change its target/arguments/icon resolution.
  */
-export function isAppIndexChange(fileName: string | null | undefined, startMenu: boolean): boolean {
+export function isAppIndexChange(
+  fileName: string | null | undefined,
+  startMenu: boolean,
+  eventType?: string,
+): boolean {
   if (!fileName) return true;
+  if (hasSkippedScanDirectory(fileName)) return false;
   const extension = path.extname(fileName).toLowerCase();
+  if (eventType === "change") return extension === ".lnk";
   if (WATCHED_EXTENSIONS.has(extension)) return true;
   return startMenu && extension === "";
 }
@@ -77,8 +92,8 @@ export function watchAppIndexRoots(
   for (const [root, startMenu] of unique) {
     if (!existsSync(root)) continue;
     try {
-      const watcher = watch(root, { recursive: true, persistent: false }, (_event, fileName) => {
-        if (isAppIndexChange(fileName, startMenu)) schedule(startMenu);
+      const watcher = watch(root, { recursive: true, persistent: false }, (eventType, fileName) => {
+        if (isAppIndexChange(fileName, startMenu, eventType)) schedule(startMenu);
       });
       watcher.on("error", () => watcher.close());
       watchers.push(watcher);

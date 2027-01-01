@@ -11,6 +11,8 @@ const HEADER_HEIGHT = 62;
 const ROW_HEIGHT = 44;
 const VISIBLE_ROWS = 9;
 const FOOTER_HEIGHT = 28;
+/** Destroy the hidden panel after this long; the next summon rebuilds it. */
+const HIDDEN_DESTROY_MS = 2 * 60_000;
 
 export interface SuperActionResult {
   ok: boolean;
@@ -37,6 +39,7 @@ export class SuperPanelController {
   private readonly blurBound = new WeakSet<BrowserWindow>();
   private blurCloseArmedAt = 0;
   private blurCloseTimer: NodeJS.Timeout | null = null;
+  private hiddenDestroyTimer: NodeJS.Timeout | null = null;
 
   constructor(
     private readonly helper: MouseHelper,
@@ -119,6 +122,7 @@ export class SuperPanelController {
   }
 
   private show(): void {
+    this.cancelHiddenDestroy();
     const rows = this.model ? Math.min(VISIBLE_ROWS, this.model.actions.length) : 1;
     const height = HEADER_HEIGHT + rows * ROW_HEIGHT + FOOTER_HEIGHT + 10;
     const area = screen.getDisplayNearestPoint(this.point).workArea;
@@ -186,6 +190,23 @@ export class SuperPanelController {
     }
     const window = this.panel.current;
     if (window && window.isVisible()) window.hide();
+    this.scheduleHiddenDestroy();
+  }
+
+  private cancelHiddenDestroy(): void {
+    if (this.hiddenDestroyTimer) clearTimeout(this.hiddenDestroyTimer);
+    this.hiddenDestroyTimer = null;
+  }
+
+  private scheduleHiddenDestroy(): void {
+    this.cancelHiddenDestroy();
+    if (!this.panel.current) return;
+    this.hiddenDestroyTimer = setTimeout(() => {
+      this.hiddenDestroyTimer = null;
+      const window = this.panel.current;
+      if (window && !window.isVisible()) this.panel.destroy();
+    }, HIDDEN_DESTROY_MS);
+    this.hiddenDestroyTimer.unref?.();
   }
 
   private async run(id: string): Promise<SuperActionResult> {

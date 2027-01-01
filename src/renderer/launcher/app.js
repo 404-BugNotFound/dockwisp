@@ -439,6 +439,70 @@ function iconFor(match) {
   return fallback;
 }
 
+const iconUrlUpdates = new Map();
+const MAX_PENDING_ICON_UPDATES = 2000;
+
+function mergeIconUpdatesInto(list) {
+  let changed = false;
+  if (iconUrlUpdates.size === 0) return false;
+  for (const match of list) {
+    if (match.iconUrl) continue;
+    const url = iconUrlUpdates.get(match.id);
+    if (url) {
+      match.iconUrl = url;
+      changed = true;
+    }
+  }
+  return changed;
+}
+
+function refreshRenderedResultIcons() {
+  for (const row of results.children) {
+    const index = Number(row.dataset.index);
+    const match = matches[index];
+    if (!match || !match.iconUrl) continue;
+    const current = row.firstElementChild;
+    if (current && current.tagName === "IMG" && current.getAttribute("src") === match.iconUrl) {
+      continue;
+    }
+    const icon = iconFor(match);
+    if (current) current.replaceWith(icon);
+    else row.prepend(icon);
+  }
+}
+
+function refreshRenderedHomeIcons() {
+  for (const item of home.children) {
+    const match = homeMatches.find((entry) => entry.id === item.dataset.matchId);
+    if (!match || !match.iconUrl) continue;
+    const current = item.firstElementChild;
+    if (current && current.tagName === "IMG" && current.getAttribute("src") === match.iconUrl) {
+      continue;
+    }
+    const icon = iconFor(match);
+    if (current) current.replaceWith(icon);
+    else item.prepend(icon);
+  }
+}
+
+function applyIconUpdates(updates) {
+  if (updates && typeof updates === "object") {
+    for (const [id, url] of Object.entries(updates)) {
+      if (typeof url !== "string" || !url.startsWith("data:image/")) continue;
+      iconUrlUpdates.delete(id);
+      iconUrlUpdates.set(id, url);
+      if (iconUrlUpdates.size > MAX_PENDING_ICON_UPDATES) {
+        const oldest = iconUrlUpdates.keys().next().value;
+        if (oldest !== undefined) iconUrlUpdates.delete(oldest);
+      }
+    }
+  }
+  const matchesChanged = mergeIconUpdatesInto(matches);
+  const homeChanged = mergeIconUpdatesInto(homeMatches);
+  if (matchesChanged && results.children.length > 0) refreshRenderedResultIcons();
+  if (homeChanged && !home.hidden && home.children.length > 0) refreshRenderedHomeIcons();
+}
+
 function desiredHeight() {
   if (!settingsPanel.hidden) return SETTINGS_HEIGHT;
   // Home grid visible
@@ -565,6 +629,7 @@ function renderHome() {
   homeMatches.forEach((match) => {
     const item = document.createElement("div");
     item.className = "home-item";
+    item.dataset.matchId = match.id;
     item.append(iconFor(match));
     const label = document.createElement("span");
     label.className = "home-label";
@@ -663,8 +728,10 @@ async function runSearch(input, quiet = false) {
       // pinned items listed under them; otherwise the pinned grid is shown.
       const candidates = list.filter((match) => match.action === "clipboard-candidate");
       homeMatches = list.filter((match) => match.action !== "clipboard-candidate");
+      mergeIconUpdatesInto(homeMatches);
       if (candidates.length > 0) {
         matches = [...candidates, ...homeMatches];
+        mergeIconUpdatesInto(matches);
         selected = 0;
         showResults();
         return;
@@ -713,6 +780,7 @@ async function runSearch(input, quiet = false) {
     }
 
     matches = applyFileTagFilter(withPlainTextPasteCandidate(list));
+    mergeIconUpdatesInto(matches);
     selected = 0;
     const renderStarted = performance.now();
     showResults();
@@ -1354,6 +1422,7 @@ async function handleContextAction(match, action, position) {
     try {
       const nextHome = await api.pinMatch(match.id, !match.pinned);
       homeMatches = nextHome || [];
+      mergeIconUpdatesInto(homeMatches);
       // Refresh current view so pinned state updates.
       if (query.value) {
         runSearch();
@@ -3099,6 +3168,9 @@ api.onIndexUpdated(() => {
   // the user types must not add another stale search beside the pending latest.
   if (!launcher.hidden) void runTypedSearch();
 });
+if (typeof api.onIconsUpdated === "function") {
+  api.onIconsUpdated((updates) => applyIconUpdates(updates));
+}
 
 /* ---------- theme ---------- */
 const themeChoices = document.querySelector("#theme-choices");

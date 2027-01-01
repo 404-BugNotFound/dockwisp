@@ -4,9 +4,14 @@ import path from "node:path";
 
 const OCR_TIMEOUT_MS = 90_000;
 // Idle time after the last recognition before the worker is recycled to free
-// ONNX Runtime arena memory (a primed worker holds ~450-700 MB, a fresh one
-// with only models loaded ~250 MB).
-const OCR_RECYCLE_IDLE_MS = 5 * 60_000;
+// ONNX Runtime arena memory (a recognised worker holds ~450-700 MB, a fresh
+// one with only models loaded ~250 MB).
+const OCR_RECYCLE_IDLE_MS = 2 * 60_000;
+// Idle time after the last OCR/warmup activity before the worker is stopped
+// entirely. Screenshots warm the models without running recognition, so a
+// session that never OCRs does not keep a helper process resident forever;
+// recycling a worker does not extend this deadline.
+const OCR_STOP_IDLE_MS = 10 * 60_000;
 const OCR_MAX_UPSCALED_SIDE = 1_920;
 const OCR_UPSCALE_THRESHOLD = 1_400;
 const OCR_MODEL_FILES = [
@@ -31,7 +36,6 @@ interface OcrWorkerRecognizeRequest {
 
 interface OcrWorkerWarmupRequest {
   type: "warmup";
-  imagePath?: string;
 }
 
 type OcrWorkerRequest = OcrWorkerRecognizeRequest | OcrWorkerWarmupRequest;
@@ -125,13 +129,16 @@ class PaddleOcrClient {
   private starting: Promise<UtilityProcess> | null = null;
   private nextId = 1;
   private pending = new Map<number, PendingOcrRequest>();
-  // The worker stays resident for the app's lifetime: a cold start (process
-  // spawn + model load) is what made the first OCR after a pause slow. After
-  // a period of inactivity it is recycled into a fresh process (models loaded,
-  // not yet primed) to release ONNX Runtime arena memory.
+  // Kept across screenshots so model loading is not repeated: a cold start
+  // (process spawn + model load) is what made the first OCR slow. After a
+  // period of inactivity it is recycled into a fresh process (models loaded)
+  // to release ONNX Runtime arena memory, and stopped entirely after a longer
+  // idle period so a session that never OCRs does not keep it resident.
   private warmed = false;
-  private primed = false;
   private recycleTimer: NodeJS.Timeout | null = null;
+  private idleStopTimer: NodeJS.Timeout | null = null;
+  /** Wall-clock deadline for stopping the idle worker entirely. */
+  private idleStopAt = 0;
   private lifecycleRegistered = false;
 
   async recognize(imagePath: string): Promise<string> {
@@ -145,14 +152,20 @@ class PaddleOcrClient {
 
   private async run(imagePath: string, layout: boolean): Promise<OcrLayoutResult> {
     if (!existsSync(imagePath)) throw new Error(`OCR 图片不存在：${imagePath}`);
+    this.idleStopAt = Date.now() + OCR_STOP_IDLE_MS;
     this.cancelRecycle();
+    this.cancelIdleStop();
     const worker = await this.ensureWorker();
-    this.primed = true;
+    this.warmed = true;
     const id = this.nextId++;
     return new Promise<OcrLayoutResult>((resolve, reject) => {
       const timer = setTimeout(() => {
         this.pending.delete(id);
         reject(new Error("文字识别超时"));
+        if (this.pending.size === 0) {
+          this.scheduleRecycle();
+          this.scheduleIdleStop();
+        }
       }, OCR_TIMEOUT_MS);
       this.pending.set(id, { resolve, reject, timer, layout });
       try {
@@ -172,10 +185,15 @@ class PaddleOcrClient {
   }
 
   /**
-   * Make sure the worker is running with models loaded. With `prime`, also
-   * run one throwaway recognition so ONNX Runtime kernels and arenas are hot.
+   * Make sure the worker is running with its models loaded. Idempotent: when a
+   * warmed worker is already resident this refreshes the idle-stop deadline and
+   * postpones an imminent recycle so the worker is not replaced mid-selection.
    */
-  warmup(prime: boolean): void {
+  warmup(): void {
+    this.warmupWorker(true);
+  }
+
+  private warmupWorker(refreshActivity: boolean): void {
     try {
       const modelDirectory = resolveModelDirectory();
       if (OCR_MODEL_FILES.some((name) => !existsSync(path.join(modelDirectory, name)))) {
@@ -184,22 +202,20 @@ class PaddleOcrClient {
     } catch {
       return;
     }
+    if (refreshActivity) this.idleStopAt = Date.now() + OCR_STOP_IDLE_MS;
     const alreadyRunning = this.worker !== null && this.worker.pid !== undefined;
-    if (alreadyRunning && this.warmed && (!prime || this.primed)) return;
+    if (alreadyRunning && this.warmed) {
+      if (refreshActivity && this.recycleTimer) this.scheduleRecycle();
+      this.scheduleIdleStop();
+      return;
+    }
     this.ensureWorker().then(
       (worker) => {
         try {
-          const imagePath = path.join(__dirname, "ocr-warmup.png");
-          const request: OcrWorkerWarmupRequest = {
-            type: "warmup",
-            ...(prime && existsSync(imagePath) ? { imagePath } : {}),
-          };
+          const request: OcrWorkerWarmupRequest = { type: "warmup" };
           worker.postMessage(request);
           this.warmed = true;
-          if (prime) {
-            this.primed = true;
-            this.scheduleRecycle();
-          }
+          this.scheduleIdleStop();
         } catch {
           // Ignore: a failed warmup must never affect pending requests.
         }
@@ -221,16 +237,40 @@ class PaddleOcrClient {
     this.recycleTimer.unref();
   }
 
-  /** Replace an idle, primed worker with a fresh one that only loads models. */
+  private cancelIdleStop(): void {
+    if (this.idleStopTimer) clearTimeout(this.idleStopTimer);
+    this.idleStopTimer = null;
+  }
+
+  private scheduleIdleStop(): void {
+    this.cancelIdleStop();
+    if (!this.worker) return;
+    const deadline = this.idleStopAt || Date.now() + OCR_STOP_IDLE_MS;
+    const delay = Math.max(0, deadline - Date.now());
+    this.idleStopTimer = setTimeout(() => {
+      this.idleStopTimer = null;
+      if (this.pending.size > 0) {
+        this.scheduleIdleStop();
+        return;
+      }
+      this.stop();
+    }, delay);
+    this.idleStopTimer.unref();
+  }
+
+  /** Replace an idle, recognised worker with a fresh one that only loads models. */
   private recycle(): void {
     this.recycleTimer = null;
-    if (!this.primed || !this.worker) return;
+    if (!this.warmed || !this.worker) return;
     if (this.pending.size > 0) {
       this.scheduleRecycle();
       return;
     }
+    // Recycling releases arena memory without extending the idle-stop deadline.
+    const idleStopAt = this.idleStopAt;
     this.stop();
-    this.warmup(false);
+    this.idleStopAt = idleStopAt;
+    this.warmupWorker(false);
   }
 
   private ensureWorker(): Promise<UtilityProcess> {
@@ -295,15 +335,19 @@ class PaddleOcrClient {
     } else {
       pending.reject(new Error(response.error || "文字识别失败"));
     }
-    if (this.pending.size === 0) this.scheduleRecycle();
+    if (this.pending.size === 0) {
+      this.scheduleRecycle();
+      this.scheduleIdleStop();
+    }
   }
 
   private handleExit(child: UtilityProcess, code: number): void {
     if (this.worker !== child) return;
     this.worker = null;
     this.warmed = false;
-    this.primed = false;
+    this.idleStopAt = 0;
     this.cancelRecycle();
+    this.cancelIdleStop();
     for (const pending of this.pending.values()) {
       clearTimeout(pending.timer);
       pending.reject(new Error(`OCR 进程已退出（代码 ${code}）`));
@@ -313,10 +357,11 @@ class PaddleOcrClient {
 
   private stop(): void {
     this.cancelRecycle();
+    this.cancelIdleStop();
     this.worker?.kill();
     this.worker = null;
     this.warmed = false;
-    this.primed = false;
+    this.idleStopAt = 0;
     for (const pending of this.pending.values()) {
       clearTimeout(pending.timer);
       pending.reject(new Error("OCR 进程已停止"));
@@ -341,12 +386,12 @@ export function recognizeImageLayout(imagePath: string): Promise<OcrLayoutResult
 }
 
 /**
- * Keep the resident OCR worker ready. `prime` (used when the screenshot
- * overlay opens) also runs one throwaway recognition so the user's first real
- * recognition is fast; without it (app startup) only the models are loaded.
+ * Keep the OCR worker ready with its models loaded. Called when the screenshot
+ * overlay opens; the first actual recognition warms ONNX Runtime's kernels
+ * itself, so a screenshot that is never OCR'd costs no recognition work.
  * Idempotent and never throws: missing models return silently; a crashed
  * worker is restarted.
  */
-export function warmupOcr(prime = true): void {
-  paddleOcr.warmup(prime);
+export function warmupOcr(): void {
+  paddleOcr.warmup();
 }

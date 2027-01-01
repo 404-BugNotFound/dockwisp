@@ -5,6 +5,11 @@ import os from "node:os";
 import path from "node:path";
 import { shell, type ShortcutDetails } from "electron";
 import { buildSearchForms } from "../core/matcher";
+import { isSkippedScanDirectoryName } from "../core/app-scan";
+import {
+  filterNewInstalledApps,
+  type InstalledApp,
+} from "../core/installed-apps";
 import {
   isShellAppPath,
   isUwpAppId,
@@ -61,8 +66,10 @@ function scanDirectory(
   }
   for (const entry of entries) {
     if (result.size >= MAX_SCANNED_ENTRIES) return;
-    if (entry.isDirectory()) scanDirectory(path.join(directory, entry.name), source, result, depth + 1);
-    else addLaunchable(directory, entry, source, result);
+    if (entry.isDirectory()) {
+      if (isSkippedScanDirectoryName(entry.name)) continue;
+      scanDirectory(path.join(directory, entry.name), source, result, depth + 1);
+    } else addLaunchable(directory, entry, source, result);
   }
 }
 
@@ -86,6 +93,7 @@ async function scanDirectoryAsync(
   for (const entry of entries) {
     if (result.size >= MAX_SCANNED_ENTRIES) return;
     if (entry.isDirectory()) {
+      if (isSkippedScanDirectoryName(entry.name)) continue;
       await scanDirectoryAsync(path.join(directory, entry.name), source, result, depth + 1);
     } else {
       addLaunchable(directory, entry, source, result);
@@ -224,6 +232,67 @@ function mergeStartApps(
   }
 }
 
+/**
+ * Merge applications discovered from the uninstall registry. Their launch
+ * path is a real executable, so they are skipped when a scanned shortcut,
+ * Start App or custom/pinned item already targets that executable or already
+ * carries the same display name. This is what makes normally-installed apps
+ * without Start Menu shortcuts (e.g. MSI Afterburner) searchable without
+ * creating duplicates for apps that do have shortcuts.
+ */
+function mergeInstalledApps(
+  installedApps: InstalledApp[],
+  startApps: ResolvedStartApp[],
+  result: Map<string, AppEntry>,
+): void {
+  if (installedApps.length === 0) return;
+  const existingNames = new Set<string>();
+  const existingTargets = new Set<string>();
+  const existingDirectories = new Set<string>();
+  const addTarget = (targetPath: string): void => {
+    const normalized = path.resolve(targetPath);
+    existingTargets.add(normalized.toLowerCase());
+    existingDirectories.add(path.dirname(normalized).toLowerCase());
+  };
+  for (const entry of result.values()) {
+    existingNames.add(entry.name.toLowerCase());
+    if (isShellAppPath(entry.path)) continue;
+    if (path.extname(entry.path).toLowerCase() === ".lnk") {
+      const link = readShortcutCached(entry.path);
+      if (link?.target) addTarget(link.target);
+      continue;
+    }
+    if (entry.isApp) addTarget(entry.path);
+  }
+  // Start App entries launch through the shell and may carry a concrete target
+  // (auto-generated items) or a KnownFolder executable path.
+  for (const app of startApps) {
+    if (app.target) {
+      addTarget(app.target);
+    } else if (!isUwpAppId(app.appId)) {
+      const resolved = resolveKnownFolderPath(app.appId);
+      if (resolved) addTarget(resolved);
+    }
+  }
+  for (const app of filterNewInstalledApps(
+    installedApps,
+    existingNames,
+    existingTargets,
+    existingDirectories,
+  )) {
+    const key = app.path.toLowerCase();
+    if (result.has(key)) continue;
+    result.set(key, {
+      id: entryId(app.path),
+      name: app.name,
+      path: app.path,
+      source: "installed",
+      isApp: true,
+      ...buildSearchForms(app.name),
+    });
+  }
+}
+
 /** The Start Menu and desktop folders buildApplicationIndex scans, in order. */
 function scanRoots(): Array<{ directory: string; source: AppEntry["source"] }> {
   const roots: Array<{ directory: string; source: AppEntry["source"] }> = [];
@@ -244,10 +313,11 @@ export function buildApplicationIndex(
   customItems: string[],
   pinnedPaths: string[] = [],
   startApps: ResolvedStartApp[] = [],
+  installedApps: InstalledApp[] = [],
 ): AppEntry[] {
   const result = new Map<string, AppEntry>();
   for (const root of scanRoots()) scanDirectory(root.directory, root.source, result);
-  return finishApplicationIndex(result, customItems, pinnedPaths, startApps);
+  return finishApplicationIndex(result, customItems, pinnedPaths, startApps, installedApps);
 }
 
 /**
@@ -258,10 +328,11 @@ export async function buildApplicationIndexAsync(
   customItems: string[],
   pinnedPaths: string[] = [],
   startApps: ResolvedStartApp[] = [],
+  installedApps: InstalledApp[] = [],
 ): Promise<AppEntry[]> {
   const result = new Map<string, AppEntry>();
   for (const root of scanRoots()) await scanDirectoryAsync(root.directory, root.source, result);
-  return finishApplicationIndex(result, customItems, pinnedPaths, startApps);
+  return finishApplicationIndex(result, customItems, pinnedPaths, startApps, installedApps);
 }
 
 function finishApplicationIndex(
@@ -269,6 +340,7 @@ function finishApplicationIndex(
   customItems: string[],
   pinnedPaths: string[],
   startApps: ResolvedStartApp[],
+  installedApps: InstalledApp[],
 ): AppEntry[] {
   for (const item of customItems) addCustomItem(item, result);
   // Ensure pinned app/file paths are present even if removed from custom items.
@@ -284,6 +356,7 @@ function finishApplicationIndex(
   // duplicate auto-generated entries).
   const pinned = new Set(pinnedPaths.map((item) => path.resolve(item).toLowerCase()));
   mergeStartApps(startApps, result, pinned);
+  mergeInstalledApps(installedApps, startApps, result);
 
   // A Start Menu shortcut and a desktop shortcut commonly point at the same
   // executable. They are indexed under different filesystem paths, so without

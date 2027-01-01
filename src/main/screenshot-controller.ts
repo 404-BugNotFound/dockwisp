@@ -235,8 +235,6 @@ export class ScreenshotController {
     } catch {
       // Best-effort warmup; capture() will retry on demand.
     }
-    // The OCR worker is resident; load its models once at startup.
-    warmupOcr(false);
   }
 
   /** Register the global screenshot hotkey; returns it on success, "" on failure. */
@@ -408,7 +406,8 @@ export class ScreenshotController {
       this.longSession.dispose();
       this.endLongCapture();
     }
-    // No-op when the resident worker is already warm; restarts it if it died.
+    // Load the OCR models in the background while the user picks a region.
+    // No-op when the worker is already warm; restarts it if it died.
     warmupOcr();
 
     // If an overlay is already on screen (repeated trigger), reset it first so

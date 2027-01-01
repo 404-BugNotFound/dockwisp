@@ -238,4 +238,11 @@ export class SingleToolWindow {
   get current(): BrowserWindow | null {
     return this.window && !this.window.isDestroyed() ? this.window : null;
   }
+
+  /** Destroy the window so its renderer process exits and releases memory. */
+  destroy(): void {
+    const window = this.window;
+    this.window = null;
+    if (window && !window.isDestroyed()) window.destroy();
+  }
 }

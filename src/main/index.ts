@@ -47,7 +47,7 @@ import {
 } from "../core/types";
 import { buildApplicationIndex, buildApplicationIndexAsync } from "./app-index";
 import { watchAppIndexRoots } from "./app-index-watcher";
-import { hasPeIcon, loadIcoFile, loadPeIcon } from "./exe-icon";
+import { IconService } from "./icon-service";
 import { englishTranslateScore, matchBuiltinFeatures } from "../core/builtin-features";
 import { TranslateWindowController } from "./translate-window-controller";
 import {
@@ -62,6 +62,11 @@ import {
   refreshStartApps,
   type ResolvedStartApp,
 } from "./start-apps";
+import {
+  loadCachedInstalledApps,
+  refreshInstalledApps,
+  type InstalledApp,
+} from "./installed-apps";
 import { registerUpdater } from "./updater";
 import { diagLog } from "./diag-log";
 import { rendererSearchDiagnostic, SEARCH_VISIBLE_ROWS } from "../core/search-performance";
@@ -430,20 +435,21 @@ const SYSTEM_ICON_URLS: Record<string, string> = {
 const systemIconCache = new Map<string, string>();
 
 async function warmSystemIcons(): Promise<void> {
-  await Promise.all(
-    SYSTEM_COMMANDS.map(async (command) => {
-      const source =
-        command.iconSource ??
-        (command.run && command.run.type !== "uri" ? command.run.target : undefined);
-      if (!source || !path.isAbsolute(source)) return;
-      try {
-        const icon = await app.getFileIcon(source, { size: "large" });
-        if (!icon.isEmpty()) systemIconCache.set(command.id, icon.toDataURL());
-      } catch {
-        // Optional Windows components may be missing; use the fallback icon.
-      }
-    }),
-  );
+  if (!iconService) return;
+  // One at a time: extraction runs in the background worker and the shell
+  // fallback stays serial instead of firing dozens of lookups at startup.
+  for (const command of SYSTEM_COMMANDS) {
+    const source =
+      command.iconSource ??
+      (command.run && command.run.type !== "uri" ? command.run.target : undefined);
+    if (!source || !path.isAbsolute(source)) continue;
+    try {
+      const url = await iconService.load(source);
+      if (url) systemIconCache.set(command.id, url);
+    } catch {
+      // Optional Windows components may be missing; use the fallback icon.
+    }
+  }
 }
 
 const SYSTEM_COMMANDS: SystemCommand[] = [
@@ -985,12 +991,20 @@ function sha1(value: string): string {
   return createHash("sha1").update(value).digest("hex");
 }
 
-const iconCache = new Map<string, string>();
+/** Background icon extraction/caching; created once the app is ready. */
+let iconService: IconService | null = null;
+
+async function shellIconDataUrl(source: string): Promise<string | undefined> {
+  const image = await app.getFileIcon(source, { size: "large" });
+  return image.isEmpty() ? undefined : image.toDataURL();
+}
 
 /** launcher:search stages slower than this are written to logs/search.log. */
 const SLOW_SEARCH_LOG_MS = 150;
 /** Delay before the startup Get-StartApps run, so first searches are not contended. */
 const START_APPS_STARTUP_DELAY_MS = 15_000;
+/** Delay before the lighter uninstall-registry scan (apps without shortcuts). */
+const INSTALLED_APPS_STARTUP_DELAY_MS = 5_000;
 /** Minimum gap between Start Apps re-enumerations triggered by Start Menu changes. */
 const START_APPS_MIN_INTERVAL_MS = 60_000;
 /** Main-thread stall probe: tick interval and the stall length worth logging. */
@@ -1315,117 +1329,85 @@ function pluginDescription(plugin: LoadedPlugin): string {
   return [...new Set(descriptions)].slice(0, 2).join(" · ");
 }
 
-/** Files that already are the icon; the shell would return their file-type handler's icon instead. */
-const IMAGE_ICON_EXTENSIONS = new Set([".png", ".jpg", ".jpeg", ".bmp", ".gif", ".ico"]);
+const pendingIconUpdates = new Map<string, Promise<void>>();
 
-async function appIconUrl(filePath: string): Promise<string | undefined> {
-  if (!filePath || !existsSync(filePath)) return undefined;
-  const cached = iconCache.get(filePath);
-  if (cached) return cached;
-  try {
-    if (IMAGE_ICON_EXTENSIONS.has(path.extname(filePath).toLowerCase())) {
-      const image = nativeImage.createFromPath(filePath);
-      if (image.isEmpty()) return undefined;
-      const url = image.toDataURL();
-      iconCache.set(filePath, url);
-      return url;
-    }
-    // Shell shortcut icons are often the generic .lnk page + arrow. Resolve the
-    // target (or the shortcut's explicit icon) so the result shows the app icon.
-    let iconSource = filePath;
-    let iconIndex = 0;
-    let iconTarget: string | undefined;
-    if (path.extname(filePath).toLowerCase() === ".lnk") {
-      try {
-        const shortcut = shell.readShortcutLink(filePath);
-        if (shortcut.target && existsSync(shortcut.target)) iconTarget = shortcut.target;
-        // app.getFileIcon on an .ico/.png returns the blank file-type page
-        // (seen with Feishu's icon.ico); load such icon files directly.
-        if (
-          shortcut.icon &&
-          IMAGE_ICON_EXTENSIONS.has(path.extname(shortcut.icon).toLowerCase()) &&
-          existsSync(shortcut.icon)
-        ) {
-          let image = nativeImage.createFromPath(shortcut.icon);
-          if (!image.isEmpty()) {
-            if (image.getSize().width > 64) {
-              image = image.resize({ width: 64, height: 64, quality: "best" });
-            }
-            const url = image.toDataURL();
-            iconCache.set(filePath, url);
-            return url;
-          }
-        }
-        if (shortcut.icon && existsSync(shortcut.icon)) {
-          iconSource = shortcut.icon;
-          iconIndex = shortcut.iconIndex ?? 0;
-        } else if (shortcut.target && existsSync(shortcut.target)) {
-          iconSource = shortcut.target;
-        }
-      } catch {
-        // Keep the shortcut icon if the link cannot be read.
-      }
-    }
-    // The shell returns the generic program icon for many executables (large
-    // Electron apps among them); read the embedded icon resource first.
-    const embedded = hasPeIcon(iconSource)
-      ? loadPeIcon(iconSource, iconIndex)
-      : loadIcoFile(iconSource);
-    // A shortcut icon file the shell cannot render (an unreadable or non-icon
-    // file) falls back to the shortcut target's embedded icon.
-    const targetIcon =
-      !embedded && iconSource !== filePath && iconTarget && hasPeIcon(iconTarget)
-        ? loadPeIcon(iconTarget)
-        : undefined;
-    const image =
-      embedded ?? targetIcon ?? (await app.getFileIcon(iconSource, { size: "large" }));
-    const url = image.toDataURL();
-    iconCache.set(filePath, url);
-    return url;
-  } catch {
-    return undefined;
+function sendIconUpdate(matchId: string, iconUrl: string): void {
+  if (!launcher || launcher.isDestroyed()) return;
+  const contents = launcher.webContents;
+  if (contents.isDestroyed()) return;
+  contents.send("launcher:icons-updated", { [matchId]: iconUrl });
+}
+
+function peekAppIcon(match: AppMatch): string | undefined {
+  if (!iconService) return undefined;
+  if (match.iconPath) {
+    const cached = iconService.peek(match.iconPath);
+    if (cached) return cached;
   }
+  return iconService.peek(match.path);
+}
+
+async function resolveAppIcon(match: AppMatch): Promise<string | undefined> {
+  if (!iconService) return undefined;
+  if (match.iconPath) {
+    const url = await iconService.load(match.iconPath);
+    if (url) return url;
+  }
+  return iconService.load(match.path);
+}
+
+function requestIconUpdate(match: AppMatch): void {
+  if (!iconService || pendingIconUpdates.has(match.id)) return;
+  // Defer past the search IPC reply: resolving a shortcut and starting the
+  // worker do synchronous work before their first await.
+  const task = new Promise<void>((resolve) => {
+    setImmediate(() => {
+      resolveAppIcon(match)
+        .then((iconUrl) => {
+          if (iconUrl) sendIconUpdate(match.id, iconUrl);
+        })
+        .catch(() => undefined)
+        .finally(resolve);
+    });
+  }).finally(() => {
+    pendingIconUpdates.delete(match.id);
+  });
+  pendingIconUpdates.set(match.id, task);
 }
 
 /**
- * Serialise a match for the renderer. Plugin icons use a file URL; app/file
- * icons are rendered to data URLs (bounded by the caller to the top results).
+ * Serialise one match for the renderer. Plugin icons use a file URL; app icons
+ * come from the in-memory icon memo, and uncached ones are resolved in the
+ * background rather than awaited here.
  */
-async function serializeMatch(
-  match: SearchMatch,
-  withIcon: boolean,
-): Promise<SearchMatch> {
+function serializeMatch(match: SearchMatch, withIcon: boolean): SearchMatch {
   if (match.kind === "plugin") {
     if (match.iconPath && existsSync(match.iconPath)) {
       return { ...match, iconUrl: pathToFileURL(match.iconPath).toString() };
     }
     return match;
   }
-  if (match.kind === "app" && withIcon && match.iconPath) {
-    const iconUrl = await appIconUrl(match.iconPath);
+  if (match.kind === "app" && withIcon && !match.iconUrl) {
+    const iconUrl = peekAppIcon(match);
     if (iconUrl) return { ...match, iconUrl };
-  }
-  if ((match.kind === "app" || match.kind === "file") && withIcon) {
-    const iconUrl = await appIconUrl(match.path);
-    return iconUrl ? { ...match, iconUrl } : match;
+    requestIconUpdate(match);
   }
   return match;
 }
 
 /**
- * Serialise a result set, attaching real icons only to the initially visible
- * rows. PE/shortcut icon extraction does synchronous random-access reads, so
- * doing it for off-screen rows delays the search IPC and therefore typing.
+ * Serialise a result set, attaching cached icons only to the initially visible
+ * rows. Unresolved icons are requested off the search path and pushed to the
+ * renderer later via "launcher:icons-updated", so PE/shortcut extraction, PNG
+ * encoding or a stalled shell lookup can never delay the search IPC reply.
  */
 async function serializeMatches(matches: SearchMatch[]): Promise<SearchMatch[]> {
-  return Promise.all(
-    matches.map((match, index) => {
-      // App icons are the user-facing requirement; extracting icons for arbitrary
-      // files is slow (dozens of shell icon lookups per query) and not worth it.
-      const wantsIcon = match.kind === "app" && index < SEARCH_VISIBLE_ROWS;
-      return serializeMatch(match, wantsIcon);
-    }),
-  );
+  return matches.map((match, index) => {
+    // App icons are the user-facing requirement; extracting icons for arbitrary
+    // files is slow (dozens of shell icon lookups per query) and not worth it.
+    const wantsIcon = match.kind === "app" && index < SEARCH_VISIBLE_ROWS;
+    return serializeMatch(match, wantsIcon);
+  });
 }
 
 /** Strip the volatile fields from a match to store a clean pinned snapshot. */
@@ -1682,6 +1664,12 @@ void app.whenReady().then(async () => {
   const captureSettingsPath = process.argv
     .find((item) => item.startsWith("--capture-settings="))
     ?.slice(19);
+  // Icons are extracted, encoded and cached in a background utility process,
+  // so parsing executables or encoding PNGs never blocks the main thread.
+  iconService = new IconService({
+    cacheFile: path.join(app.getPath("userData"), "icon-cache.json"),
+    shellIcon: shellIconDataUrl,
+  });
   // Shell icon lookup can take seconds on an unhealthy/RDP shell. Warm it in
   // the background; searches use the existing SVG fallback until it finishes.
   // Never make keyboard input wait for unrelated system-command decoration.
@@ -1712,17 +1700,21 @@ void app.whenReady().then(async () => {
 
   const startAppsCache = path.join(app.getPath("userData"), "start-apps.json");
   let startApps = loadCachedStartApps(startAppsCache);
+  const installedAppsCache = path.join(app.getPath("userData"), "installed-apps.json");
+  let installedApps = loadCachedInstalledApps(installedAppsCache);
   const rebuildApplications = (): AppEntry[] =>
     buildApplicationIndex(
       settingsStore.get().customLaunchItems,
       pinnedAppPaths(settingsStore.get().pinnedMatches),
       startApps,
+      installedApps,
     );
   const rebuildApplicationsAsync = (): Promise<AppEntry[]> =>
     buildApplicationIndexAsync(
       settingsStore.get().customLaunchItems,
       pinnedAppPaths(settingsStore.get().pinnedMatches),
       startApps,
+      installedApps,
     );
   let applications = rebuildApplications();
   let commands = registry.getCommands();
@@ -1767,6 +1759,22 @@ void app.whenReady().then(async () => {
     return window;
   };
   launcher = buildLauncher();
+
+  // Warm icons for pinned entries off the critical path. Everything else is
+  // resolved lazily through the background worker and then served from its
+  // on-disk cache, so startup does not read every app's executable.
+  if (!smokeTest && !ocrSmokeTestPath && !captureUiPath && !captureSettingsPath) {
+    setTimeout(() => {
+      if (!iconService) return;
+      const paths: string[] = [];
+      for (const item of settingsStore.get().pinnedMatches) {
+        if (item.path) paths.push(item.path);
+        const indexed = applications.find((entry) => entry.id === item.id);
+        if (indexed?.iconPath) paths.push(indexed.iconPath);
+      }
+      iconService.prewarm(paths);
+    }, 2_500).unref();
+  }
 
   // Only an explicit drag of the search bar (and "还原默认位置") changes the
   // saved position. Showing, resizing, the hub and quitting never write it.
@@ -2058,64 +2066,85 @@ void app.whenReady().then(async () => {
   };
   const sameStartApps = (left: ResolvedStartApp[], right: ResolvedStartApp[]): boolean =>
     JSON.stringify(left) === JSON.stringify(right);
+  const sameInstalledApps = (left: InstalledApp[], right: InstalledApp[]): boolean =>
+    JSON.stringify(left) === JSON.stringify(right);
+  const updateStartApps = (fresh: ResolvedStartApp[]): void => {
+    if (fresh.length === 0 || sameStartApps(fresh, startApps)) return;
+    startApps = fresh;
+    void refreshApplications();
+  };
+  const updateInstalledApps = (fresh: InstalledApp[]): void => {
+    if (fresh.length === 0 || sameInstalledApps(fresh, installedApps)) return;
+    installedApps = fresh;
+    void refreshApplications();
+  };
+  const refreshWindowsApps = async (): Promise<void> => {
+    try {
+      updateStartApps(await refreshStartApps(startAppsCache));
+    } catch {
+      // Keep the cached Start Apps list when enumeration fails.
+    }
+    try {
+      updateInstalledApps(await refreshInstalledApps(installedAppsCache));
+    } catch {
+      // Keep the cached discovered apps list when enumeration fails.
+    }
+  };
   if (!smokeTest && !ocrSmokeTestPath) {
-    // PowerShell Get-StartApps takes seconds of CPU; let the first launcher
-    // searches run before it starts. The cached list is already loaded.
+    // The cached lists load immediately; these refreshes only pick up changes
+    // since the last run. The uninstall-registry scan is cheap and gives apps
+    // installed without shortcuts a fast first-launch refresh. The heavier
+    // Get-StartApps run waits until first searches are out of the way.
+    setTimeout(() => {
+      void refreshInstalledApps(installedAppsCache)
+        .then(updateInstalledApps)
+        .catch(() => {});
+    }, INSTALLED_APPS_STARTUP_DELAY_MS);
     setTimeout(() => {
       void refreshStartApps(startAppsCache)
-        .then((fresh) => {
-          if (fresh.length === 0 || sameStartApps(fresh, startApps)) return;
-          startApps = fresh;
-          void refreshApplications();
-        })
+        .then(updateStartApps)
         .catch(() => {});
     }, START_APPS_STARTUP_DELAY_MS);
   }
 
   // New installs drop shortcuts into the Start Menu / desktop: rescan those
   // right away, then re-enumerate Start Apps (localized names, UWP entries)
-  // when a Start Menu folder changed. Enumerations run one at a time, at most
-  // once per START_APPS_MIN_INTERVAL_MS; requests in between collapse into one.
-  let startAppsRefreshing = false;
-  let startAppsRefreshTimer: NodeJS.Timeout | null = null;
-  let lastStartAppsRefresh = 0;
-  const refreshStartAppsInBackground = (): void => {
-    if (startAppsRefreshTimer) return;
+  // and uninstall-registry apps when a Start Menu folder changed. Refreshes run
+  // one at a time, at most once per START_APPS_MIN_INTERVAL_MS; requests in
+  // between collapse into one.
+  let windowsAppsRefreshing = false;
+  let windowsAppsRefreshTimer: NodeJS.Timeout | null = null;
+  let lastWindowsAppsRefresh = 0;
+  const refreshWindowsAppsInBackground = (): void => {
+    if (windowsAppsRefreshTimer) return;
     const wait = Math.max(
       0,
-      lastStartAppsRefresh + START_APPS_MIN_INTERVAL_MS - Date.now(),
-      startAppsRefreshing ? START_APPS_MIN_INTERVAL_MS : 0,
+      lastWindowsAppsRefresh + START_APPS_MIN_INTERVAL_MS - Date.now(),
+      windowsAppsRefreshing ? START_APPS_MIN_INTERVAL_MS : 0,
     );
-    startAppsRefreshTimer = setTimeout(() => {
-      startAppsRefreshTimer = null;
-      if (startAppsRefreshing) {
-        refreshStartAppsInBackground();
+    windowsAppsRefreshTimer = setTimeout(() => {
+      windowsAppsRefreshTimer = null;
+      if (windowsAppsRefreshing) {
+        refreshWindowsAppsInBackground();
         return;
       }
-      startAppsRefreshing = true;
-      void refreshStartApps(startAppsCache)
-        .then((fresh) => {
-          if (fresh.length === 0 || sameStartApps(fresh, startApps)) return;
-          startApps = fresh;
-          void refreshApplications();
-        })
-        .catch(() => {})
-        .finally(() => {
-          startAppsRefreshing = false;
-          lastStartAppsRefresh = Date.now();
-        });
+      windowsAppsRefreshing = true;
+      void refreshWindowsApps().finally(() => {
+        windowsAppsRefreshing = false;
+        lastWindowsAppsRefresh = Date.now();
+      });
     }, wait);
   };
   const stopAppIndexWatch =
     !smokeTest && !ocrSmokeTestPath && process.platform === "win32"
       ? watchAppIndexRoots((change) => {
           void refreshApplications();
-          if (change.startMenu) refreshStartAppsInBackground();
+          if (change.startMenu) refreshWindowsAppsInBackground();
         })
       : () => undefined;
   app.on("will-quit", () => {
     stopAppIndexWatch();
-    if (startAppsRefreshTimer) clearTimeout(startAppsRefreshTimer);
+    if (windowsAppsRefreshTimer) clearTimeout(windowsAppsRefreshTimer);
   });
 
   /**
@@ -4215,11 +4244,15 @@ void app.whenReady().then(async () => {
   if (ocrSmokeTestPath) {
     try {
       const text = await recognizeImageFile(path.resolve(ocrSmokeTestPath));
+      const iconUrl = await iconService?.load(process.execPath);
+      if (typeof iconUrl !== "string" || !iconUrl.startsWith("data:image/png;base64,")) {
+        throw new Error("OCR smoke icon extraction failed");
+      }
       const compact = text.replace(/\s+/g, "").toLowerCase();
       if (!compact.includes("mymemory") || !compact.includes("你好") || !compact.includes("世界")) {
         throw new Error(`OCR smoke output was incomplete: ${text}`);
       }
-      console.log(`DOCKWISP_OCR_SMOKE:${JSON.stringify({ text })}`);
+      console.log(`DOCKWISP_OCR_SMOKE:${JSON.stringify({ text, icon: true })}`);
       helper.stop();
       quitting = true;
       app.quit();
@@ -4242,6 +4275,8 @@ void app.whenReady().then(async () => {
       "({ query: Boolean(document.querySelector('#query')), settings: Boolean(document.querySelector('#settings')) })",
       true,
     );
+    const smokeIconUrl = await iconService?.load(process.execPath);
+    const iconOk = typeof smokeIconUrl === "string" && smokeIconUrl.startsWith("data:image/png;base64,");
     // 逐页点击侧栏打开 12 个设置分类页，收集每个页面的脚本/预加载/渲染进程错误。
     const settingsPageOrder = [
       "general", "hotkeys", "translation", "clipboard", "record", "content",
@@ -4313,6 +4348,37 @@ void app.whenReady().then(async () => {
       });
     }
     const toolPages = await smokeToolPages();
+    const iconEventOk =
+      typeof smokeIconUrl === "string" && smokeIconUrl
+        ? await (async () => {
+            try {
+              await contents.executeJavaScript(
+                `(() => {
+                  matches = [{ id: "smoke-icon-row", kind: "app", title: "Smoke", subtitle: "", score: 1 }];
+                  selected = 0;
+                  showResults();
+                  return true;
+                })()`,
+                true,
+              );
+              contents.send("launcher:icons-updated", { "smoke-icon-row": smokeIconUrl });
+              for (let attempt = 0; attempt < 40; attempt += 1) {
+                await new Promise((resolve) => setTimeout(resolve, 25));
+                const updated = await contents.executeJavaScript(
+                  `(() => {
+                    const image = document.querySelector("#results li.result img");
+                    return Boolean(image && image.getAttribute("src") === ${JSON.stringify(smokeIconUrl)});
+                  })()`,
+                  true,
+                );
+                if (updated) return true;
+              }
+              return false;
+            } catch {
+              return false;
+            }
+          })()
+        : false;
     const failedPages = toolPages.filter((page) => page.errors.length > 0);
     const failedSettingsPages = settingsPages.filter(
       (page) => page.errors.length > 0 || !page.navOk || !page.contentOk,
@@ -4324,6 +4390,8 @@ void app.whenReady().then(async () => {
         commands: commands.length,
         renderer,
         helper: helperReady,
+        icon: iconOk,
+        iconEvent: iconEventOk,
         settingsPages,
         toolPages,
       })}`,
@@ -4338,7 +4406,9 @@ void app.whenReady().then(async () => {
     if (failedPages.length > 0) {
       console.error(`DOCKWISP_SMOKE: tool pages failed: ${failedPages.map((page) => page.page).join(", ")}`);
     }
-    if (failedSettingsPages.length > 0 || failedPages.length > 0) {
+    if (!iconOk) console.error("DOCKWISP_SMOKE: icon extraction failed");
+    if (!iconEventOk) console.error("DOCKWISP_SMOKE: renderer icon update failed");
+    if (failedSettingsPages.length > 0 || failedPages.length > 0 || !iconOk || !iconEventOk) {
       app.exit(1);
       return;
     }
@@ -4356,6 +4426,7 @@ void app.whenReady().then(async () => {
   app.on("before-quit", () => {
     quitting = true;
     stopLauncherAnimation();
+    iconService?.dispose();
     usage.flush();
     videoEditor.preserveRecordingOnQuit();
     eyedropper.dispose();

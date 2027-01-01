@@ -116,7 +116,7 @@ export interface AppEntry {
   id: string;
   name: string;
   path: string;
-  source: "start-menu" | "desktop" | "custom" | "start-apps";
+  source: "start-menu" | "desktop" | "custom" | "start-apps" | "installed";
   isApp: boolean;
   /** Absolute path to a pre-resolved icon (used by Start Apps entries). */
   iconPath?: string;

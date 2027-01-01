@@ -67,6 +67,12 @@ contextBridge.exposeInMainWorld("dockwisp", {
     ipcRenderer.on("launcher:open-settings", (_event, page) => callback(page)),
   onIndexUpdated: (callback: () => void) =>
     ipcRenderer.on("launcher:index-updated", callback),
+  onIconsUpdated: (callback: (updates: Record<string, string>) => void) =>
+    ipcRenderer.on("launcher:icons-updated", (_event, updates) => {
+      if (updates && typeof updates === "object") {
+        callback(updates as Record<string, string>);
+      }
+    }),
   checkUpdate: () => ipcRenderer.invoke("updater:check"),
   downloadUpdate: (payload: unknown) => ipcRenderer.invoke("updater:download", payload),
   installUpdate: (installerPath?: string) =>
